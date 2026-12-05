@@ -111,7 +111,7 @@ The MIT license is retained in [licenses/security-audit-LICENSE](../licenses/sec
 
 ## Cross-provider councils, 2026-11-24
 
-The council workflow draws on [tstack's council procedure](https://github.com/t3dotgg/tstack/blob/11e37a74d0a6868c121cd0910ab2b3bd9873b92a/skills/council/SKILL.md) for preparing the review target, running independent reviews in parallel, and checking findings as they arrive against a stable checkout. The caller contributes its own assessment and normally asks the other two providers.
+The council workflow draws on [tstack's council procedure](https://github.com/t3dotgg/tstack/blob/11e37a74d0a6868c121cd0910ab2b3bd9873b92a/skills/council/SKILL.md) for preparing the review target, running independent reviews in parallel, and checking findings as they arrive against a stable checkout. The caller contributes its own assessment and normally asks the other two providers among Codex, Claude, and Antigravity (Gemini 4 Neon), or all three when working outside that roster.
 
 ## Updating
 

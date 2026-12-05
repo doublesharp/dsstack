@@ -5,7 +5,7 @@ description: "Use for independent model reviews of substantial changes or conseq
 
 # Independent opinions and councils
 
-For a substantial change or consequential decision, make your own assessment and prefer a [council](references/council.md) with one reviewer from each of the other two providers among Codex, Claude, and Gemini. If you work outside that roster, prefer one reviewer from each. Handle small, well-understood tasks directly. For a focused second opinion, choose one reviewer from another provider.
+For a substantial change or consequential decision, make your own assessment and prefer a [council](references/council.md) with one reviewer from each of the other two providers among Codex, Claude, and Antigravity (Gemini 4 Neon). If you work outside that roster, prefer one reviewer from each. Handle small, well-understood tasks directly. For a focused second opinion, choose one reviewer from another provider.
 
 Honor the user's roster and model choices. Choose available models and reasoning effort for the task's domain, complexity, and tool needs. Use a smaller panel when the question or budget warrants it. Report unavailable reviewers without substituting providers. If a default reviewer is unavailable, continue with the available reviews.
 

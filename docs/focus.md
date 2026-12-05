@@ -22,4 +22,4 @@ Try the decision scenarios before normal work, then inspect a small sample of co
 
 ## Custom policy belongs outside the defaults
 
-Put machine paths, hardware reserves, hosting rules, and personal preferences into your private bundle. That keeps the same public skills usable across machines and projects. [Private customization](customization.md)
+Put machine paths, hardware reserves, hosting rules, and personal preferences into your private bundle. That keeps the same public skills usable across agents, machines, and projects. [Private customization](customization.md)

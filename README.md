@@ -7,7 +7,7 @@
 
 <h1 align="center">dsstack</h1>
 
-<p align="center">16 core skills and an optional security skill for Codex and Claude, with a Python standard-library installer.</p>
+<p align="center">16 core skills and an optional security skill for coding agents, especially Codex, Claude, and Antigravity (Gemini 4 Neon), with a Python standard-library installer.</p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
@@ -18,15 +18,15 @@
 
 ---
 
-Copy a skill folder or install the collection as a bundle. Each folder contains a `SKILL.md` and any references or scripts the skill needs. Agents can select a skill from its description, or you can name it in your request.
+Copy a skill folder or install the collection as a bundle. Each folder contains a `SKILL.md` and any references or scripts the skill needs. Agents can select a skill from its description, or you can name it directly (or use your host's skill syntax, such as `$ds-debug` in Codex).
 
 ```text
-Use $ds-debug to investigate this failure.
+Use ds-debug to investigate this failure.
 ```
 
 ## Quick start
 
-From the repository root, use Python 3.9+ and Git to build a bundle. The commands without `--apply` show what will happen before you make changes. Replace `~/.agents/skills` with your host's skill directory if needed, such as `~/.claude/skills` for Claude Code.
+From the repository root, use Python 3.9+ and Git to build a bundle. The commands without `--apply` show what will happen before you make changes. Replace `~/.agents/skills` with your host's skill directory if needed, such as `~/.claude/skills` for Claude Code or `~/.gemini/config/skills` for Antigravity.
 
 ```sh
 # Preview and build a bundle.
@@ -71,7 +71,7 @@ Use `ds-web` for routine interface changes and `ds-ux` when the task calls for s
 
 ### Optional security skill
 
-[ds-security](optional-skills/ds-security/SKILL.md) covers dependency vulnerability checks and patches, focused security reviews, and requested codebase audits. Select it explicitly to add it to a bundle. To invoke it, ask `Use $ds-security to check and patch vulnerable dependencies.`
+[ds-security](optional-skills/ds-security/SKILL.md) covers dependency vulnerability checks and patches, focused security reviews, and requested codebase audits. Select it explicitly to add it to a bundle. To invoke it, ask `Use ds-security to check and patch vulnerable dependencies.`
 
 For an installation with private policy in `.local/policy`, run these commands. Omit `--local .local/policy` if you use the public defaults.
 
@@ -111,9 +111,9 @@ The bundler appends private rules to the relevant `SKILL.md` files. Use global o
 [Customization guide](docs/customization.md)
 
 <details>
-<summary><strong>Codex, Claude, and provider metadata</strong></summary>
+<summary><strong>Agent hosts and provider metadata</strong></summary>
 
-`SKILL.md` holds the instructions for both hosts. Optional `agents/openai.yaml` files supply OpenAI interface metadata. See the [OpenAI](https://developers.openai.com/codex/skills#optional-metadata) and [Claude](https://code.claude.com/docs/en/skills) documentation.
+`SKILL.md` holds the shared instructions for any skill-capable agent, including Codex, Claude, and Antigravity (Gemini 4 Neon). Optional `agents/openai.yaml` files supply OpenAI interface metadata. See the [OpenAI](https://developers.openai.com/codex/skills#optional-metadata), [Claude](https://code.claude.com/docs/en/skills), and [Antigravity](https://antigravity.google/docs/skills) documentation.
 
 </details>
 

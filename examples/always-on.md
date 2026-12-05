@@ -2,7 +2,7 @@
 
 Skills load only when a description matches the task, so the core rules can miss small or oddly worded requests. This block carries them into every session. dsstack doesn't apply it.
 
-To adopt it, add the block to your host's global instructions file, such as `~/.codex/AGENTS.md` or `~/.claude/CLAUDE.md`. Check which file your host actually loads. Replace older workflow paragraphs that say the same thing rather than keeping both.
+To adopt it, add the block to your host's global instructions file, such as `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, or `~/.gemini/config/GEMINI.md` for Antigravity. Check which file your host actually loads. Replace older workflow paragraphs that say the same thing rather than keeping both.
 
 ```markdown
 # Working style
@@ -20,7 +20,7 @@ To adopt it, add the block to your host's global instructions file, such as `~/.
 
 ## Authentication design
 
-For projects that use ds-auth, add this focused routing instruction to the same global instructions or to the project template's AGENTS.md/CLAUDE.md:
+For projects that use ds-auth, add this focused routing instruction to the same global instructions or to the project template's AGENTS.md, CLAUDE.md, or GEMINI.md:
 
 ```markdown
 When designing a new application's accounts or changing login, factors, recovery, sessions, identity linking, or delegated client access, use the ds-auth skill. Select the relevant policy profiles and record deliberate project-specific exceptions. Local-only applications may need no account.

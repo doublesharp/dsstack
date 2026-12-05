@@ -1,4 +1,4 @@
 interface:
   display_name: "DS Consult"
-  short_description: "Model councils with Codex, Claude, and Gemini"
+  short_description: "Model councils with Codex, Claude, and Antigravity (Neon)"
   default_prompt: "Use $ds-consult for an independent opinion or a bounded model council on this task."

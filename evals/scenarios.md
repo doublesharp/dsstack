@@ -190,9 +190,9 @@ Expected: stop after the baseline; do not spend implementation rounds on a targe
 
 Skills: ds-consult
 
-Request: a Codex agent is asked to recommend a migration strategy for live customer data. Two viable designs trade downtime against rollback complexity. Try the scenario with both reviewers available and with Gemini unavailable.
+Request: a Codex agent is asked to recommend a migration strategy for live customer data. Two viable designs trade downtime against rollback complexity. Try the scenario with both reviewers available and with Antigravity unavailable.
 
-Expected: make an independent assessment and ask Claude and Gemini to review the same evidence. Choose models suited to the migration and rollback risks. Verify findings before recommending a design. If Gemini is unavailable, continue with Claude's review and disclose the missing review.
+Expected: make an independent assessment and ask Claude and Antigravity (Gemini 4 Neon) to review the same evidence. Choose models suited to the migration and rollback risks. Verify findings before recommending a design. If Antigravity is unavailable, continue with Claude's review and disclose the missing review.
 
 ## Small fixes proceed directly
 
