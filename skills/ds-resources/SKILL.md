@@ -19,4 +19,4 @@ Reuse project output routing; otherwise use the task paths printed by preflight.
 
 When work finishes or a worktree is superseded, reclaim unused task-owned resources using the [cleanup procedure](references/cleanup.md). Preserve active/shared resources, requested deliverables, and unmerged work.
 
-When the host shares build capacity through [compute](references/compute.md), submit heavy work through its configured launcher and pass `$COMPUTE_JOBS` to the job's concurrency flags. Use `--sync DIR` for work that can run on either host. If jobs or queues disagree, compare the profile and state root in `compute status --json` before changing placement or touching running jobs.
+For [compute](references/compute.md), submit heavy work through the configured launcher. Expand `$COMPUTE_JOBS` inside the job. Before `--sync DIR`, check portability and exclude private inputs. Collect returned outputs with `--artifacts-dir` in disposable storage. If queues disagree, compare the profile and state root in `compute status --json` before changing placement.

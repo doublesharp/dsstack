@@ -113,6 +113,12 @@ The MIT license is retained in [licenses/security-audit-LICENSE](../licenses/sec
 
 The council workflow draws on [tstack's council procedure](https://github.com/t3dotgg/tstack/blob/11e37a74d0a6868c121cd0910ab2b3bd9873b92a/skills/council/SKILL.md) for preparing the review target, running independent reviews in parallel, and checking findings as they arrive against a stable checkout. The caller contributes its own assessment and normally asks the other two providers among Codex, Claude, and Antigravity (Gemini 4 Neon), or all three when working outside that roster.
 
+## Application reviews and evaluation
+
+Repeated application reviews found stale state after retries, a delayed response replacing a newer result, and an older editor overwriting saved work. These cases inform the [application review scenarios](../evals/scenarios.md#application-review-without-a-diff). Public copy reviews exposed unverified claims hidden behind development notes. Council reviews exposed late discovery of sharing restrictions. The examples use synthetic data.
+
+The [score calculator](../skills/ds-ux/scripts/score.py) implements this project's [rubric](../skills/ds-ux/references/rubric.md) and [acceptance rules](../skills/ds-ux/references/scoring.md#acceptance). The [Cargo Steward proxy implementation](https://github.com/0xdoublesharp/cargo-steward/blob/2d2f683c7b5694914ff8df8709c18c48597a1dd9/src/proxy/shim.rs#L484-L495) distinguishes a planned route from the proxy active on PATH.
+
 ## Updating
 
 The UX rubric, six-round budget, and rotating-provider workflow are author choices maintained in the skill's own references.

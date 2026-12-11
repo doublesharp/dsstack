@@ -344,6 +344,102 @@ class ComputeTests(ComputeCase):
 
     # ---- remote execution ---------------------------------------------------
 
+    def test_partial_source_transfer_never_starts_the_job_or_a_local_retry(self):
+        stub = Path(self.tmp.name) / "rsync"
+        stub.write_text('#!/bin/sh\nexit "$TRANSFER_STATUS"\n')
+        stub.chmod(0o755)
+        self.env["PATH"] = str(stub.parent) + os.pathsep + self.env["PATH"]
+        for code in (23, 24):
+            with self.subTest(code=code):
+                self.env["TRANSFER_STATUS"] = str(code)
+                r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                                 "--", "echo", "started")
+                self.assertEqual(r.returncode, C.EXIT_BROKER, r.stderr)
+                self.assertIn(str(code), r.stderr)
+                self.assertNotIn("started", r.stdout)
+                self.assertEqual(self.pool("shared", 4, remote=True).free_units(), 4)
+                self.assertFalse((self.state / "sync-times.json").exists())
+
+    def test_sync_omits_private_files_and_external_links_in_a_reused_job_directory(self):
+        job = self.home / "compute/jobs/work/myproj"
+        job.mkdir(parents=True)
+        for rel in (".env", "src/.env.production", ".env.local", ".local/user"):
+            for root in (self.proj, job):
+                path = root / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("private fixture")
+        (self.proj / ".env.example").write_text("sample")
+        (self.proj / "src/.env.template").write_text("sample")
+        (self.proj / "inside").symlink_to("src/a.txt")
+        (self.proj / "outside").symlink_to(self.profile)
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj), "--",
+                         "sh", "-c", "cat .env.example src/.env.template inside")
+        self.assertEqual((r.returncode, r.stdout), (0, "samplesamplea"), r.stderr)
+        for rel in (".env", "src/.env.production", ".env.local", ".local", "outside"):
+            self.assertFalse(os.path.lexists(job / rel), rel)
+
+    def test_artifact_failure_reports_delivery_separately_and_never_replays(self):
+        for code in (0, 7):
+            with self.subTest(code=code):
+                r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                                 "--artifacts", "missing.json", "built.txt", "--", "sh", "-c",
+                                 f"echo $COMPUTE_HOST; echo artifact > built.txt; exit {code}")
+                self.assertEqual(r.returncode, code or C.EXIT_BROKER, r.stderr)
+                self.assertIn("missing.json", r.stderr)
+                self.assertEqual(r.stdout.splitlines(), [HOST])
+                self.assertEqual((self.proj / "built.txt").read_text(), "artifact\n")
+
+    def test_partial_download_after_success_never_replays_the_job(self):
+        stub = Path(self.tmp.name) / "rsync"
+        stub.write_text('#!/bin/sh\ncase " $* " in *" --files-from=- "*) exit 23 ;; esac\n'
+                        'exec "$REAL_RSYNC" "$@"\n')
+        stub.chmod(0o755)
+        self.env["REAL_RSYNC"] = shutil.which("rsync")
+        self.env["PATH"] = str(stub.parent) + os.pathsep + self.env["PATH"]
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                         "--artifacts", "built.txt", "--", "sh", "-c", "echo $COMPUTE_HOST; echo ok > built.txt")
+        self.assertEqual(r.returncode, C.EXIT_BROKER, r.stderr)
+        self.assertIn("rsync exit 23", r.stderr)
+        self.assertEqual(r.stdout.splitlines(), [HOST])
+        self.assertFalse((self.proj / "built.txt").exists())
+
+    def test_artifacts_dir_keeps_relative_paths_outside_the_checkout(self):
+        dest = Path(self.tmp.name) / "returns"
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                         "--artifacts-dir", str(dest), "--artifacts", "reports/result.txt", "--",
+                         "sh", "-c", "mkdir -p reports && echo $COMPUTE_JOBS > reports/result.txt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((dest / "reports/result.txt").read_text(), "4\n")
+        self.assertFalse((self.proj / "reports").exists())
+
+    def test_stale_and_external_artifacts_are_not_delivered(self):
+        job = self.home / "compute/jobs/work/myproj"
+        (job / "reports").mkdir(parents=True)
+        (job / "reports/stale").write_text("prior run")
+        dest = Path(self.tmp.name) / "returns"
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                         "--artifacts-dir", str(dest), "--artifacts", "reports/stale", "outside/profile.json",
+                         "--", "ln", "-s", self.tmp.name, "outside")
+        self.assertEqual(r.returncode, C.EXIT_BROKER, r.stderr)
+        self.assertFalse((dest / "reports/stale").exists())
+        self.assertFalse((dest / "outside/profile.json").exists())
+
+    def test_local_job_also_delivers_into_the_requested_directory(self):
+        dest = Path(self.tmp.name) / "returns"
+        r = self.compute("run", "--class", "light", "--where", "local", "--sync", str(self.proj),
+                         "--artifacts-dir", str(dest), "--artifacts", "src/a.txt", "--",
+                         "sh", "-c", 'echo changed > "$1"', "sh", str(self.proj / "src/a.txt"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((dest / "src/a.txt").read_text(), "changed\n")
+
+    def test_artifact_paths_are_checked_before_running(self):
+        for opts in (["--artifacts", "a"], ["--sync", str(self.proj), "--artifacts", "../a"],
+                     ["--sync", str(self.proj), "--artifacts", "/a"]):
+            with self.subTest(opts=opts):
+                r = self.compute("run", "--class", "moderate", "--where", HOST, *opts, "--", "echo", "started")
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("started", r.stdout)
+
     def test_remote_run_syncs_sets_env_returns_artifacts_and_the_exit_code(self):
         env_dir = self.home / "compute/env"
         env_dir.mkdir(parents=True)
@@ -371,10 +467,12 @@ class ComputeTests(ComputeCase):
         self.assertEqual(r.stdout.strip(), "['a b', '$HOME', \"it's\"]")
 
     def test_compute_sync_file_can_keep_part_of_an_excluded_directory(self):
-        (self.proj / ".compute-sync").write_text("+ .git/\n+ .git/HEAD\n- .git/**\n")
+        (self.proj / ".env.example").write_text("project-private")
+        (self.proj / ".compute-sync").write_text("- .env*\n+ .git/\n+ .git/HEAD\n- .git/**\n")
         r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj), "--",
                          sys.executable, "-c", "import os; print(sorted(os.listdir('.git')))")
         self.assertEqual(r.stdout.strip(), "['HEAD']")
+        self.assertFalse((self.home / "compute/jobs/work/myproj/.env.example").exists())
 
     def test_profile_selects_remote_root_env_dir_and_path(self):
         self.write_profile({"hosts": {HOST: {"python": sys.executable, "root": "~/jobs-root", "env_dir": "~/envs",

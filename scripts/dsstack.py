@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build, inspect, and install portable skill bundles."""
 import argparse
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -206,7 +207,68 @@ def _scenario_errors(root, names):
     return errors
 
 
-def doctor(root, destination=None):
+def _runtime_files(path):
+    """Compare instructions and supporting files without traversing links out of a skill."""
+    files = {}
+    for base in ("SKILL.md", "agents", "scripts", "references", "assets"):
+        start = path / base
+        candidates = start.rglob("*") if start.is_dir() and not start.is_symlink() else [start]
+        for child in candidates:
+            rel = child.relative_to(path)
+            if "__pycache__" in rel.parts or child.suffix in (".pyc", ".pyo") or child.name == ".DS_Store":
+                continue
+            if child.is_symlink():
+                files[str(rel)] = ("link", str(child.readlink()))
+            elif child.is_file():
+                digest = hashlib.sha256()
+                with child.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(65536), b""):
+                        digest.update(chunk)
+                files[str(rel)] = digest.digest()
+    return files
+
+
+def _provider_errors(roots):
+    """Scan explicit provider roots, including skills outside this bundle's ownership."""
+    errors, sources, fingerprints = [], {}, {}
+    for root in dict.fromkeys(Path(r).expanduser().resolve() for r in roots):
+        if not root.is_dir():
+            errors.append(f"Missing provider directory: {root}")
+            continue
+        seen = {}
+        for path in sorted(root.iterdir()):
+            if path.name.startswith("."):
+                continue
+            entry = path / "SKILL.md"
+            try:
+                if path.is_symlink() and not path.exists():
+                    errors.append(f"Broken provider link: {path}")
+                    continue
+                if not entry.is_file():
+                    continue
+                # Third-party skills can have additional YAML fields and multiline descriptions.
+                header = entry.read_text(encoding="utf-8").split("\n---", 1)[0]
+                match = re.search(r"""(?m)^name:[ \t]*['"]?([\w-]+)['"]?[ \t]*(?:#.*)?$""", header)
+                name = match[1] if match else path.name
+                if name in seen:
+                    errors.append(f"{name}: duplicate entry at {seen[name]} and {path}")
+                seen[name] = path
+                previous = sources.setdefault(name, path)
+                if previous.resolve() == path.resolve():
+                    continue
+                for item in (previous, path):
+                    if item not in fingerprints:
+                        fingerprints[item] = _runtime_files(item)
+                a, b = fingerprints[previous], fingerprints[path]
+                changed = sorted(f for f in a.keys() | b.keys() if a.get(f) != b.get(f))
+                if changed:
+                    errors.append(f"{name}: {previous} and {path} differ in {', '.join(changed)}")
+            except (OSError, UnicodeError, RuntimeError) as exc:
+                errors.append(f"Cannot compare {path}: {exc}")
+    return errors
+
+
+def doctor(root, destination=None, scan=()):
     errors, warnings = [], []
     try:
         skills = _available_skills(root)
@@ -242,6 +304,8 @@ def doctor(root, destination=None):
                 errors.append(f"{item['name']}: {item['action']} at {item['path']}")
         if (Path(destination).expanduser() / "using-superpowers").exists():
             warnings.append("Superpowers bootstrap is present; review active configuration for competing workflow instructions")
+    if scan:
+        errors.extend(_provider_errors(([destination] if destination else []) + list(scan)))
     return {"ok": not errors, "skills": len(skills), "errors": errors, "warnings": warnings}
 
 
@@ -317,7 +381,7 @@ def _local_policy(local, names):
     local = Path(local).expanduser().resolve()
     if not local.is_dir():
         raise StackError(f"No local policy directory: {local}")
-    allowed = {"policy.md", "skills", "resource-profile.json"}
+    allowed = {"policy.md", "skills", "shared.json", "resource-profile.json"}
     for path in local.iterdir():
         if path.name not in allowed or path.is_symlink():
             raise StackError(f"Unexpected local policy entry: {path}")
@@ -331,8 +395,21 @@ def _local_policy(local, names):
             if path.suffix != ".md" or path.stem not in names or not path.is_file() or path.is_symlink():
                 raise StackError(f"Unknown skill or invalid local addition: {path}")
             additions[path.stem] = path.read_text(encoding="utf-8").strip()
+    shared = local / "shared.json"
+    groups = json.loads(shared.read_text(encoding="utf-8")) if shared.exists() else []
+    if not isinstance(groups, list):
+        raise StackError("Expected a list of rules in shared.json")
+    for rule in groups:
+        if not isinstance(rule, dict) or set(rule) != {"skills", "text"}:
+            raise StackError("Each shared rule needs skills and text")
+        targets, text = rule["skills"], rule["text"]
+        if (not isinstance(targets, list) or not targets
+                or any(not isinstance(n, str) or n not in names for n in targets)
+                or len(set(targets)) != len(targets) or not isinstance(text, str) or not text.strip()):
+            raise StackError("Shared rules need distinct bundled skill names and nonempty text")
     for name in names:
-        text = "\n\n".join(part for part in (common, additions.get(name, "")) if part)
+        parts = [common, *(r["text"].strip() for r in groups if name in r["skills"]), additions.get(name, "")]
+        text = "\n\n".join(part for part in parts if part)
         if text:
             additions[name] = text
     profile = _resources.load_profile(local, local / "resource-profile.json") if (local / "resource-profile.json").exists() else None
@@ -420,6 +497,8 @@ def main(argv=None):
     sub.add_parser("list", help="List available skills")
     check = sub.add_parser("doctor", help="Check metadata, references, and optional installed links")
     check.add_argument("--dest", type=Path)
+    check.add_argument("--scan", type=Path, action="append", default=[], metavar="DIR",
+                       help="Compare installed skill names and files across provider roots (repeatable)")
     for name in ("install", "uninstall"):
         command = sub.add_parser(name, help="Preview owned skill links; add --apply to change them")
         command.add_argument("--dest", type=Path, required=True)
@@ -441,7 +520,7 @@ def main(argv=None):
         if args.command == "list":
             result = [{k: v for k, v in item.items() if k != "text"} for item in _available_skills(root)]
         elif args.command == "doctor":
-            result = doctor(root, args.dest)
+            result = doctor(root, args.dest, args.scan)
         elif args.command == "bundle":
             result = bundle(root, args.dest, args.local, args.apply, args.include_optional, args.compare)
         elif args.command == "install":

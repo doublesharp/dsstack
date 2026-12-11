@@ -7,11 +7,11 @@ description: "Use for independent model reviews of substantial changes or conseq
 
 For a substantial change or consequential decision, make your own assessment and prefer a [council](references/council.md) with one reviewer from each of the other two providers among Codex, Claude, and Antigravity (Gemini 4 Neon). If you work outside that roster, prefer one reviewer from each. Handle small, well-understood tasks directly. For a focused second opinion, choose one reviewer from another provider.
 
-Honor the user's roster and model choices. Choose available models and reasoning effort for the task's domain, complexity, and tool needs. Use a smaller panel when the question or budget warrants it. Report unavailable reviewers without substituting providers. If a default reviewer is unavailable, continue with the available reviews.
+Check the requested providers, model settings, and sharing permissions early. Use the allowed route for the smallest sufficient material. Keep local checks moving while access is pending. Report unavailable reviewers and proceed with any permitted reviews without substituting providers.
 
 Write a fresh brief: goal, exact repository/files or diff, constraints, completed checks, question, and stop boundary. Omit secrets, unrelated context, and your preferred verdict.
 
-Tell reviewers to inspect only and start no nested agents. Inside T3, use [host delegation](references/t3.md). Elsewhere, use [standalone CLIs](references/standalone.md). A failed route does not authorize a different route or a permission bypass.
+Keep implementation assignments separate. Writers can fix their assigned files. Independent reviewers inspect a stable revision, start no nested agents, and never judge their own edits. Inside T3 use [host delegation](references/t3.md). Elsewhere use [standalone CLIs](references/standalone.md).
 
 Count only completed, substantive answers. Verify claims against the source before acting. Use one review round and at most one recheck of corrections unless the user requests another process.
 

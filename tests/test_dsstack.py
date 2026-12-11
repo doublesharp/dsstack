@@ -95,6 +95,37 @@ class StackTests(unittest.TestCase):
         self.assertFalse(ds.doctor(self.root)["ok"])
         self.assertFalse(self.dest.exists())
 
+    def test_provider_scan_checks_names_and_separately_installed_skill_files(self):
+        self.optional_bundle_source()
+        ds.install(self.root, self.dest)
+        other = self.base / "provider"
+        source = self.root / "optional-skills/ds-extra"
+        (self.dest / "ds-extra").symlink_to(source)
+        copy = other / "ds-extra"
+        shutil.copytree(source, copy)
+        def scan():
+            with redirect_stdout(io.StringIO()) as output:
+                code = ds.main(["--stack-root", str(self.root), "doctor", "--dest", str(self.dest),
+                                "--scan", str(other)])
+            self.assertEqual(code, int(not json.loads(output.getvalue())["ok"]))
+            return json.loads(output.getvalue())["errors"]
+        self.assertEqual(scan(), [])
+        (copy / "references/detail.md").write_text("different procedure")
+        errors = scan()
+        self.assertTrue(any("ds-extra" in error and "references/detail.md" in error for error in errors))
+        self.assertEqual((source / "references/detail.md").read_text(), "optional detail\n")
+        shutil.rmtree(copy)
+        copy.symlink_to(source)
+        self.assertEqual(scan(), [])
+        (other / "alias").symlink_to(source)
+        self.assertTrue(any("duplicate" in error and "ds-extra" in error for error in scan()))
+
+    def test_provider_scan_rejects_missing_root_and_dangling_link(self):
+        self.assertFalse(ds.doctor(self.root, scan=[self.dest])["ok"])
+        self.dest.mkdir()
+        (self.dest / "broken").symlink_to(self.base / "absent")
+        self.assertFalse(ds.doctor(self.root, scan=[self.dest])["ok"])
+
     def test_list_marks_optional_skills_without_selecting_them(self):
         self.skill("ds-extra", optional=True)
         output = io.StringIO()
@@ -248,6 +279,25 @@ class StackTests(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertNotIn("/private-builds", json.dumps(result))
         self.assertEqual(result["skills"], 3)
+
+    def test_shared_policy_is_scoped_and_validated_before_writes(self):
+        self.bundle_source()
+        rule = {"skills": ["ds-one", "ds-two"], "text": "Use shared private guidance."}
+        groups = self.local / "shared.json"
+        for names in ([], ["ds-typo"], ["ds-one", "ds-one"], "ds-one"):
+            groups.write_text(json.dumps([{**rule, "skills": names}]))
+            with self.assertRaises(ds.StackError):
+                ds.bundle(self.root, self.dest, self.local, apply=True)
+            self.assertFalse(self.dest.exists())
+        groups.write_text(json.dumps([rule]))
+        self.assertNotIn(rule["text"], json.dumps(ds.bundle(self.root, self.dest, self.local)))
+        ds.bundle(self.root, self.dest, self.local, apply=True)
+        def entry(name):
+            return (self.dest / "skills" / name / "SKILL.md").read_text()
+        self.assertIn(rule["text"], entry("ds-one"))
+        self.assertIn("/private-builds", entry("ds-one"))
+        self.assertIn(rule["text"], entry("ds-two"))
+        self.assertNotIn(rule["text"], entry("ds-resources"))
 
     def optional_bundle_source(self):
         self.bundle_source()

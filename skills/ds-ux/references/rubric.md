@@ -26,6 +26,6 @@ A task failure, broken keyboard/focus order, or removed essential content blocks
 
 User taste is a design constraint: translate “too grayscale” into purposeful emphasis and clearer actions, rather than adding arbitrary color or flattening everything to chase a score. Existing contrast, focus, and non-color cues still apply. Use objective measurements for verifiable claims; model ratings do not measure task success or replace functional checks.
 
-Show `Category | Mobile | Tablet | Desktop | Main evidence`, including all seven categories and calculated Overall. For candidates, show previous → candidate values and deltas. Follow with the aggregate, lowest category/device, three prioritized fixes, and ACCEPT/REVISE decision or pending evidence. Unchanged scores are not a scored design gain; report any separately observed interaction benefit.
+Show `Category | Mobile | Tablet | Desktop | Main evidence` with all seven categories, device totals, aggregate, lowest cells, and priority fixes. For candidates add previous → candidate values, deltas, and the decision. Report separately observed interaction benefits when scores stay flat.
 
 Custom iconography is a candidate improvement, not an automatic score increase. Compare the set at actual control sizes and across supported themes; preserve labels, accessible names, contrast, and familiar meanings. A coherent set matters more than bespoke decoration.

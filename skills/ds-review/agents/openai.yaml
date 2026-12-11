@@ -1,4 +1,4 @@
 interface:
   display_name: "DS Review"
-  short_description: "Must-fix review with a round limit"
-  default_prompt: "Use $ds-review to review this change and sort the findings into must-fix and follow-up."
+  short_description: "Review changes or trace bugs across an application"
+  default_prompt: "Use $ds-review to find reproducible bugs and missed cases in this application."

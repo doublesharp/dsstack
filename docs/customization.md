@@ -6,6 +6,7 @@ Keep machine paths, resource limits, personal instructions, and private helpers 
 .local/
   policy/
     policy.md                  # Added to every skill
+    shared.json                # Rules for selected skills
     skills/
       ds-resources.md          # Added only to this skill
       ds-rust.md               # Optional domain-specific rule
@@ -18,6 +19,17 @@ Keep machine paths, resource limits, personal instructions, and private helpers 
 Use `policy.md` for short rules shared by all bundled skills and `policy/skills/` for rules specific to one skill. Put rules that must apply in every session in global or project instructions. All additions remain subject to host policy and permissions. If an agent needs a private helper, give its path in the relevant policy file.
 
 Use the `ds-resources` addition for worktree location and what to do if the build volume is missing. Put the build volume and capacity settings in `resource-profile.json`.
+
+To maintain one rule for several skills, list the destinations in `shared.json`. The bundler applies these rules in order after `policy.md` and before individual additions. Each name must belong to the selected bundle.
+
+```json
+[
+  {
+    "skills": ["ds-rust", "ds-typescript"],
+    "text": "Check the team's generated client whenever the wire format changes."
+  }
+]
+```
 
 ```json
 {

@@ -116,6 +116,8 @@ DEFAULT_EXCLUDES = [
     "/cache/", "/dist/", "/reports/", "/tmp/", ".venv/", "__pycache__/",
     ".pytest_cache/", ".DS_Store", ".next/", ".turbo/",
 ]
+ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template")
+PRIVATE_INPUTS = (".env", ".env.*", ".envrc", ".local", ".direnv/")
 
 
 # --------------------------------------------------------------------------
@@ -767,6 +769,31 @@ def kill_group(proc: subprocess.Popen, sig=signal.SIGTERM, grace: float = 10.0) 
     threading.Thread(target=reaper, daemon=True).start()
 
 
+def artifact_snapshot(base: str, paths: list[str]) -> dict:
+    """Track output files in a reused checkout. Avoid following links at any level."""
+    snapshot = {}
+    if paths:
+        base = os.path.realpath(base)
+        for path in paths:
+            full = os.path.join(base, path)
+            if os.path.realpath(full) != full:
+                continue
+            try:
+                stat = os.stat(full)
+            except OSError:
+                continue
+            if os.path.isfile(full):
+                snapshot[path] = (stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+            elif os.path.isdir(full):
+                snapshot[path] = None  # Changing a child need not change the directory timestamp.
+    return snapshot
+
+
+def available_artifacts(base: str, paths: list[str], before: dict) -> list[str]:
+    after = artifact_snapshot(base, paths)
+    return [p for p, stamp in after.items() if stamp is None or stamp != before.get(p)]
+
+
 def remote_run(req: dict) -> int:
     """Acquire slot+dir, report READY, wait for GO, run the job. See protocol in the module docs."""
     def say(tag: str, payload: dict) -> None:
@@ -861,6 +888,8 @@ def remote_run(req: dict) -> int:
         argv = ["/bin/bash", "-c", wrapper, "bash", *env_files, "--", *req["argv"]]
 
         runs = os.path.join(base, "runs", job_id + ".json")
+        artifacts = req.get("artifacts", [])
+        before = artifact_snapshot(jobdir, artifacts)
         atomic_write(runs, {"state": "running", "pid": os.getpid(), "start": time.time()})
         try:
             proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -890,7 +919,8 @@ def remote_run(req: dict) -> int:
         threading.Thread(target=watch_stdin, daemon=True).start()
         rc = proc.wait()
         rc = 128 - rc if rc < 0 else rc
-        atomic_write(runs, {"state": "done", "rc": rc, "end": time.time(), "killed_by": stop["sig"]})
+        atomic_write(runs, {"state": "done", "rc": rc, "end": time.time(), "killed_by": stop["sig"],
+                            "artifacts": available_artifacts(jobdir, artifacts, before)})
         return rc
     finally:
         if lease:
@@ -1006,6 +1036,7 @@ class Remote:
             "id": ctx["id"], "project": ctx["project"], "dir": ctx["dirname"], "class": ctx["class"],
             "pool": pool, "units": self.h["pools"].get(pool, 0), "weight": weight,
             "argv": ctx["argv"], "cmd": ctx["cmd"], "cwd_rel": ctx.get("cwd_rel", "."),
+            "artifacts": ctx.get("artifacts", []),
             "jobs": self.h["jobs"].get(ctx["class"], 4), "host": self.host,
             "marker": self.h.get("measure_marker"), "ignore_measure": ctx.get("ignore_measure", False),
             "path_prepend": self.h.get("path_prepend", []),
@@ -1030,6 +1061,10 @@ def sync_filters(sync_dir: str, includes: list[str], excludes: list[str]) -> lis
                 line = line.strip()
                 if line and not line.startswith("#"):
                     rules.append(f"--filter={line}")
+    # Project filters can exclude templates too. Hide private inputs on the
+    # sender only so --delete can remove prior copies in the builder's mirror.
+    rules.extend(f"--include={pat}" for pat in ENV_TEMPLATES)
+    rules.extend(f"--filter=H {pat}" for pat in PRIVATE_INPUTS)
     rules += [f"--exclude={pat}" for pat in DEFAULT_EXCLUDES]
     return rules
 
@@ -1103,22 +1138,26 @@ def run_remote(remote: Remote, ctx: dict, args) -> tuple[str, int, str]:
         log(f"{ctx['host']}: slot {data.get('slot')} held; syncing")
         if ctx.get("sync_dir"):
             started = time.time()
-            rc = rsync_up(remote, ctx, jobdir)
-            if rc in (0, 23, 24) and ctx.get("state_root"):
-                record_sync(ctx["state_root"], sync_key(ctx["host"], ctx.get("project"), ctx.get("dirname")),
-                            time.time() - started)
-            if rc not in (0, 23, 24):
+            try:
+                rc = rsync_up(remote, ctx, jobdir)
+            except (OSError, UnicodeError) as exc:
                 proc.stdin.close()
                 proc.wait()
-                return "unreachable", 0, f"rsync failed (exit {rc})"
-            if rc in (23, 24):
-                log("rsync reported vanished/unreadable files (continuing)")
+                return "error", EXIT_BROKER, f"source sync failed: {exc}"
+            if rc:
+                proc.stdin.close()
+                proc.wait()
+                return "error", EXIT_BROKER, f"source sync failed (rsync exit {rc}); job did not run"
+            if ctx.get("state_root"):
+                record_sync(ctx["state_root"], sync_key(ctx["host"], ctx.get("project"), ctx.get("dirname")),
+                            time.time() - started)
         try:
             proc.stdin.write(b"GO\n")
             proc.stdin.flush()
         except (BrokenPipeError, OSError):
             proc.wait()
-            return "unreachable", 0, "connection lost before start"
+            # GO may already have reached the builder. Never dispatch twice.
+            return "ran", 255, "connection lost sending GO; remote job outcome unknown"
         log(f"{ctx['host']}: running ({ctx['class']}, COMPUTE_JOBS={req['jobs']}) in {jobdir}")
 
         def pump():
@@ -1154,7 +1193,8 @@ def run_remote(remote: Remote, ctx: dict, args) -> tuple[str, int, str]:
         else:
             detail = ""
         if ctx.get("artifacts"):
-            fetch_artifacts(remote, ctx, jobdir)
+            result = remote.call("result", remote.req(id=ctx["id"])) or {}
+            rc = deliver_artifacts(ctx, rc, result.get("artifacts", []), remote, jobdir)
         return "ran", rc, detail
     except RemoteInterrupted:
         abort_remote()
@@ -1181,25 +1221,43 @@ def fetch_result(remote: Remote, job_id: str) -> tuple[int | None, str]:
 
 def rsync_up(remote: Remote, ctx: dict, jobdir: str) -> int:
     src = ctx["sync_dir"].rstrip("/") + "/"
-    cmd = ["rsync", "-a", "--delete", "--copy-unsafe-links", "--timeout=120",
+    cmd = ["rsync", "-a", "--delete", "--safe-links", "--timeout=120",
            *sync_filters(ctx["sync_dir"], ctx.get("includes", []), ctx.get("excludes", [])),
            "-e", remote.rsync_e(), src, f"{remote.h['ssh']}:{jobdir}/"]
     return subprocess.run(cmd).returncode
 
 
-def fetch_artifacts(remote: Remote, ctx: dict, jobdir: str) -> None:
-    base = ctx["sync_dir"]
-    for art in ctx["artifacts"]:
-        rel = os.path.normpath(art)
-        if rel.startswith("..") or os.path.isabs(rel):
-            log(f"artifact {art!r} must be relative to the synced dir; skipped")
-            continue
-        dest = os.path.join(base, os.path.dirname(rel))
-        os.makedirs(dest, exist_ok=True)
-        cmd = ["rsync", "-a", "-e", remote.rsync_e(), f"{remote.h['ssh']}:{jobdir}/{rel}", dest + "/"]
-        cp = subprocess.run(cmd, capture_output=True, text=True)
-        if cp.returncode != 0:
-            log(f"artifact {art}: not copied back (rsync exit {cp.returncode})")
+def deliver_artifacts(ctx: dict, rc: int, available: list[str], remote: Remote | None = None,
+                      jobdir: str | None = None) -> int:
+    """Copy requested outputs once, preserving a nonzero command result."""
+    if not ctx.get("artifacts"):
+        return rc
+    base = os.path.realpath(ctx["artifacts_dir"])
+    paths = []
+    for path in ctx["artifacts"]:
+        dest = os.path.join(base, path)
+        if path not in available or os.path.realpath(dest) != dest:
+            log(f"artifact {path!r} missing, unchanged, or linked")
+        else:
+            paths.append(path)
+    try:
+        if paths and (remote or base != os.path.realpath(ctx["sync_dir"])):
+            os.makedirs(base, exist_ok=True)
+            # Keep user paths out of the remote shell, including wildcard characters.
+            cmd = ["rsync", "-ar", "--safe-links", "--from0", "--files-from=-", "--timeout=120"]
+            if remote:
+                cmd.extend(["-e", remote.rsync_e(), f"{remote.h['ssh']}:{jobdir}/"])
+            else:
+                cmd.append(ctx["sync_dir"] + "/")
+            cp = subprocess.run([*cmd, base + "/"], input=b"\0".join(map(os.fsencode, paths)) + b"\0")
+            if cp.returncode:
+                raise OSError(f"rsync exit {cp.returncode}")
+        if len(paths) != len(ctx["artifacts"]):
+            raise OSError("incomplete output")
+    except OSError as exc:
+        log(f"job exited {rc}; artifact delivery failed: {exc}")
+        return rc or EXIT_BROKER
+    return rc
 
 
 # --------------------------------------------------------------------------
@@ -1212,6 +1270,8 @@ def run_local_job(ctx: dict, lease: Lease | None, cfg: dict, resource_leases: li
     env.update({"COMPUTE_JOBS": str(jobs), "COMPUTE_CLASS": ctx["class"], "COMPUTE_HOST": "local",
                 "COMPUTE_SLOT": lease.label if lease else "light"})
     env.setdefault("CARGO_BUILD_JOBS", str(jobs))
+    paths = ctx.get("artifacts", [])
+    before = artifact_snapshot(ctx["sync_dir"], paths)
     pass_fds = tuple(fd for acquired in ([lease] if lease else []) + (resource_leases or []) for fd in acquired.fds)
     try:
         proc = subprocess.Popen(ctx["argv"], cwd=ctx.get("cwd"), env=env, pass_fds=pass_fds, start_new_session=True)
@@ -1243,7 +1303,8 @@ def run_local_job(ctx: dict, lease: Lease | None, cfg: dict, resource_leases: li
             signal.signal(s, h)
     if got["sig"] is not None:
         return 128 + got["sig"]
-    return 128 - rc if rc < 0 else rc
+    return deliver_artifacts(ctx, 128 - rc if rc < 0 else rc,
+                             available_artifacts(ctx["sync_dir"], paths, before))
 
 
 # --------------------------------------------------------------------------
@@ -1526,6 +1587,14 @@ def cmd_run(args, rest: list[str]) -> int:
     sync_dir = os.path.abspath(args.sync) if args.sync else None
     if sync_dir and not os.path.isdir(sync_dir):
         die(f"--sync {args.sync}: not a directory", 2)
+    if args.artifacts and not sync_dir:
+        die("--artifacts requires --sync DIR", 2)
+    if args.artifacts_dir and not args.artifacts:
+        die("--artifacts-dir requires --artifacts PATH", 2)
+    artifacts_dir = os.path.abspath(args.artifacts_dir) if args.artifacts_dir else sync_dir
+    for path in args.artifacts or []:
+        if os.path.isabs(path) or ".." in path.split(os.sep) or os.path.normpath(path) == ".":
+            die(f"artifact {path!r} must be a relative path within --sync DIR", 2)
     arch = "any" if args.arch == "any" else normalize_arch(args.arch)
     explicit_host = where if where not in ("auto", "local") else None
     if explicit_host and explicit_host not in cfg["hosts"]:
@@ -1562,7 +1631,9 @@ def cmd_run(args, rest: list[str]) -> int:
     ctx = {
         "id": f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}", "class": cls, "argv": rest,
         "cmd": " ".join(shlex.quote(a) for a in rest)[:300], "cwd": os.getcwd(), "project": project,
-        "dirname": dirname, "sync_dir": sync_dir, "artifacts": args.artifacts or [], "host": None,
+        "dirname": dirname, "sync_dir": sync_dir, "artifacts": [os.path.normpath(p) for p in args.artifacts or []],
+        "artifacts_dir": artifacts_dir,
+        "host": None,
         "cwd_rel": cwd_rel, "includes": args.include or [], "excludes": args.exclude or [],
         "ignore_measure": args.ignore_measure, "state_root": root,
         "resources": resources,
@@ -2049,6 +2120,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--host", help="host used for auto overflow (default from config)")
     r.add_argument("--sync", metavar="DIR", help="portable job: rsync DIR to the remote host when it runs there")
     r.add_argument("--artifacts", nargs="+", metavar="PATH", help="paths relative to --sync DIR to copy back")
+    r.add_argument("--artifacts-dir", metavar="DIR", help="destination for returned paths (default: --sync DIR)")
     r.add_argument("--project", help="override the remote project name")
     r.add_argument("--name", help="override the remote dir name")
     r.add_argument("--resource", metavar="NAME", help="exclusive host resource required before CPU admission")

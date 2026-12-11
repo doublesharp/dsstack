@@ -47,7 +47,7 @@ Start a fresh agent session after installation. Keep the bundle in a durable loc
 2. For each host, preview `uninstall` from the old bundle and `install` from the candidate. The candidate reports old links it would replace as conflicts. Check each conflict against the uninstall plan and resolve any others before switching.
 3. Apply the old bundle's `uninstall`, then apply the candidate's `install`. Run `doctor --dest` from the candidate using the same host directory. Check any separately installed optional skill's link and start a fresh agent session.
 
-Keep the previous bundle for rollback. To switch back, uninstall the candidate first, then reinstall the previous bundle.
+Keep the previous bundle for rollback. To switch back, uninstall the candidate first, then reinstall the previous bundle. To compare separate installations, repeat `doctor --scan DIR` for each skill directory in one command. This also checks skills managed by other projects. [Provider checks](docs/validation.md#provider-checks)
 
 For development, running `install` from the source checkout links the host directly to the files you edit.
 
@@ -58,7 +58,7 @@ Start with `ds-work`, `ds-debug`, `ds-tdd`, and `ds-review`. Choose domain skill
 | Area | Skills | What they help with |
 | :--- | :--- | :--- |
 | Delivery | [ds-work](skills/ds-work/SKILL.md) · [ds-plan](skills/ds-plan/SKILL.md) | Task lists, plans, blockers, and handoffs. |
-| Correctness | [ds-debug](skills/ds-debug/SKILL.md) · [ds-tdd](skills/ds-tdd/SKILL.md) · [ds-review](skills/ds-review/SKILL.md) | Reproduce failures, test fixes, and review concrete defects. |
+| Correctness | [ds-debug](skills/ds-debug/SKILL.md) · [ds-tdd](skills/ds-tdd/SKILL.md) · [ds-review](skills/ds-review/SKILL.md) | Reproduce failures, test fixes, and review a diff or an application. |
 | Consultation | [ds-consult](skills/ds-consult/SKILL.md) | Get independent opinions and choose a council suited to the decision. |
 | Resources | [ds-resources](skills/ds-resources/SKILL.md) | Check disk capacity, schedule shared builds, and clean up task-owned output. |
 | Languages & services | [ds-rust](skills/ds-rust/SKILL.md) · [ds-typescript](skills/ds-typescript/SKILL.md) · [ds-solidity](skills/ds-solidity/SKILL.md) | Rust tests, TypeScript services, and Solidity contracts. |
@@ -67,7 +67,7 @@ Start with `ds-work`, `ds-debug`, `ds-tdd`, and `ds-review`. Choose domain skill
 | Models & design | [ds-ai](skills/ds-ai/SKILL.md) · [ds-ux](skills/ds-ux/SKILL.md) | Test model-backed features and run a scored UX improvement cycle. |
 | Writing | [ds-write](skills/ds-write/SKILL.md) | Draft and edit prose while preserving facts and the writer's voice. |
 
-Use `ds-web` for routine interface changes and `ds-ux` when the task calls for scored design iterations. Cross-provider reviews require access to the requested providers.
+Use `ds-web` for routine interface changes. Use `ds-ux` to explore concepts, score the current experience, or improve it in measured rounds. Cross-provider reviews require access to the requested providers.
 
 ### Optional security skill
 
@@ -99,7 +99,7 @@ dsstack/
     └── backups/            Recovery material
 ```
 
-Put shared additions in `.local/policy/policy.md`, per-skill additions in `.local/policy/skills/<skill-name>.md`, and capacity settings in `.local/policy/resource-profile.json`. Pass the policy directory when you build the bundle.
+Put rules for all skills in `.local/policy/policy.md`, rules for selected groups in `.local/policy/shared.json`, and individual additions in `.local/policy/skills/<skill-name>.md`. Store capacity settings in `.local/policy/resource-profile.json`. Pass the policy directory when you build the bundle.
 
 ```sh
 python3 scripts/dsstack.py bundle --dest .local/bundles/personal-v1 --local .local/policy

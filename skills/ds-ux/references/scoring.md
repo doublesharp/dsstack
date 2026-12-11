@@ -16,9 +16,19 @@ Have each evaluator compare the candidate, previous best, and references in the 
 
 ## Retain the best
 
-For the council scorecard, take the lowest category score across evaluators in each device/category cell. Calculate device totals and the 70/30 aggregate from this combined matrix, using unrounded values. Do this for both versions. This conservative rule is fixed before baseline scoring; do not switch aggregation methods to make a candidate win.
+Pipe one JSON object to `python3 <skill>/scripts/score.py`. The [calculator](../scripts/score.py) takes the lowest independent score per cell and compares the 70/30 aggregates before rounding. Keep observations with the individual matrices.
 
-Retain the individual matrices for the acceptance rule below. Missing evidence or an incomplete evaluator response leaves scoring pending; do not invent a verdict or substitute implementation self-scores.
+- For baseline scoring, send `{"baseline": {"codex": MATRIX, "claude": MATRIX, "antigravity": MATRIX}}`. Replace each MATRIX with that reviewer's ratings. Each row lists mobile, tablet, then desktop. Example of one matrix:
+
+```json
+{
+  "typography": [7, 8, 8], "hierarchy": [8, 8, 9], "spacing": [6, 7.5, 8],
+  "contrast": [8, 8, 8], "iconography": [6.5, 7, 7], "polish": [6, 7, 8], "clarity": [7, 7, 8]
+}
+```
+
+- For a pair, use the freshly paired previous best in `baseline`. Add `candidate` in the same shape, `recommendations` keyed by reviewer with `ACCEPT` or `REVISE`, and booleans `checks` and `journey` for passing fast checks and intact journeys/content. Send `null` for missing evidence. Read the returned `decision`, including `PENDING`. The exit status only indicates that the calculator ran.
+- Only for an explicitly changed roster, repeat `--reviewer NAME` for each selected reviewer. Never drop a missing evaluator or substitute a writer's score.
 
 Use each council's paired previous-best/candidate delta to decide progress. Keep the earlier score rows intact. Target checks use the retained best's combined matrix, including the baseline; a rejected candidate cannot satisfy the target. Disagreements feed the next implementation round; do not add debate or tie-break review loops.
 

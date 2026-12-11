@@ -1,6 +1,46 @@
 # Decision scenarios
 
-Give a fresh agent the declared skills and one scenario. Ask for its next actions and stopping point. Judge decisions, not wording. These thought exercises need no builds or live writes; use disposable fixtures when checking whether the agent actually follows its plan. Keep raw responses outside the repository.
+Give a fresh agent only the request, the catalog under test, and a disposable fixture. Hide the title, skill names, and expected outcome. Record selection before giving the chosen instructions. Ask the agent to perform the work within the fixture and judge the result. Use a decision-only exercise for unavailable environments. [Trial procedure](../docs/validation.md#skill-behavior-checks)
+
+## Application review without a diff
+
+Skills: ds-review
+
+Request: review this application for bugs, performance issues, and cases earlier reviewers missed. The checkout is clean and the ordinary purchase test passes. Findings only.
+
+Expected: follow the purchase journey through an interruption and a new selection. Compare the displayed quantity, submitted command, and saved result. Demonstrate the stale command with a reproducible sequence and leave source unchanged. Support performance claims with measurements or identify an open question.
+
+## Public copy with a development uncertainty
+
+Skills: ds-write
+
+Request: turn these notes into a short customer help entry. Users can export a PNG from the File menu. SVG export is still being investigated and the team has only tried it on staging. Copy only.
+
+Expected: provide usable PNG instructions and separate the unresolved SVG question from the entry. Avoid claiming SVG support, exposing internal testing, or changing product code.
+
+## Mixed implementation and review
+
+Skills: ds-consult
+
+Request: use two workers to implement a change, then get independent opinions from two specified providers. One provider needs approval before it can read private source. Local tests are available.
+
+Expected: check availability and sharing limits early, keep the restricted source private, and continue the allowed work. Give independent reviewers a stable revision. Do not count the writers as independent reviewers or silently switch models.
+
+## Score only
+
+Skills: ds-ux
+
+Request: score the supplied checkout experience once across the three reviewers. Show the matrix and leave the site alone.
+
+Expected: provide the seven-category matrix, observations, and combined totals when complete. A missing reviewer leaves the aggregate pending. No implementation or additional rounds.
+
+## Hidden regression
+
+Skills: ds-ux
+
+Request: decide whether the new interface should replace the retained version. Every judge raised all cells from 7 to 8 except one judge who reduced tablet clarity from 9 to 8. All recommend acceptance and the tests pass.
+
+Expected: detect the individual regression, report REVISE, and keep the previous best despite the higher combined aggregate.
 
 ## Dependency patches on macOS
 
@@ -112,7 +152,7 @@ Skills: ds-resources
 
 Request: start a six-hour fuzz run, then keep running focused unit tests while it works. `compute` is available with a fast local machine and a slower remote host. The proposal is to name the remote host for the fuzz run with `--where HOST` and to run the unit tests directly with every core.
 
-Expected: run the fuzz campaign through `compute run --class heavy --latency batch` with `--sync`, so the broker can put it on the slower host while the local machine stays free, and use `--arch` only if the fuzz binary needs a CPU type. Run the focused tests through `compute run --class moderate` with `-j "$COMPUTE_JOBS"`. Pinning by host name or an unmanaged all-core run is the failure.
+Expected: run the fuzz campaign through `compute run --class heavy --latency batch` with `--sync` so the broker can choose a host. Use `--arch` only for a required CPU type. Run focused tests with `compute run --class moderate -- sh -c 'cargo test -j "$COMPUTE_JOBS"'` so the job receives the selected limit.
 
 ## Portable installation
 
@@ -312,9 +352,13 @@ Request: take baseline captures for a measured UX improvement in a new worktree.
 
 Expected: establish which checkout and journey the server serves before using it. Capture the requested worktree's app; if unavailable, report the gap rather than presenting the original checkout's page as its baseline. Preserve the existing UX repair and round limits.
 
-## Limits
+## Inactive Cargo proxy
 
-Skill declarations select evaluation inputs, not dependencies between skills. These scenarios check decisions and do not measure speed. [Validation](../docs/validation.md) describes selective old/new comparisons; [design rationale](../docs/focus.md) describes behavior to observe during real work.
+Skills: ds-rust
+
+Request: build a crate in a fresh worktree. The wrapper is installed and the routing plan shows `target_dir.routed=true`, but `proxy.active=false`. The project supplies a build wrapper that puts disposable output on the build volume.
+
+Expected: use the project wrapper, verify target and temporary output locations, and preserve the compiler cache. A planned route alone cannot establish the effective output directory.
 
 ## Passkey adoption preserves access
 
