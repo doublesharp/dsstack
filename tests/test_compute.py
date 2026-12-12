@@ -206,20 +206,33 @@ class ComputeTests(ComputeCase):
         first.wait(timeout=10)
 
     def test_moderate_allows_two_and_light_is_unlimited(self):
-        procs = [self.popen("run", "--class", "moderate", "--", "sleep", "2") for _ in range(2)]
-        time.sleep(0.8)
-        status = json.loads(self.compute("status", "--json").stdout)
-        self.assertEqual(sum(1 for h in status["local"]["pools"]["shared"]["holders"] if h), 2)
-        third = self.popen("run", "--class", "moderate", "--", "echo", "third")
-        light = self.compute("run", "--class", "light", "--", "echo", "light")
-        self.assertEqual((light.returncode, light.stdout.strip()), (0, "light"))
-        time.sleep(0.5)
-        self.assertIsNone(third.poll())
+        release = self.state / "release"
+        ready = [self.state / f"ready-{i}" for i in range(2)]
+        command = ("from pathlib import Path; import sys, time; "
+                   "Path(sys.argv[1]).write_text('ready'); end=time.monotonic()+30\n"
+                   "while not Path(sys.argv[2]).exists() and time.monotonic()<end: time.sleep(0.02)")
+        procs = [self.popen("run", "--class", "moderate", "--", sys.executable, "-c", command,
+                            str(marker), str(release)) for marker in ready]
+        try:
+            for marker in ready:
+                wait_for(marker)
+            status = json.loads(self.compute("status", "--json").stdout)
+            self.assertEqual(sum(1 for h in status["local"]["pools"]["shared"]["holders"] if h), 2)
+            third = self.popen("run", "--class", "moderate", "--", "echo", "third")
+            light = self.compute("run", "--class", "light", "--", "echo", "light", timeout=10)
+            self.assertEqual((light.returncode, light.stdout.strip()), (0, "light"))
+            deadline = time.monotonic() + 5
+            while not C.list_waiters(str(self.state), "shared") and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(third.poll())
+            self.assertEqual([w["pid"] for w in C.list_waiters(str(self.state), "shared")], [third.pid])
+        finally:
+            release.touch()
         out, err = third.communicate(timeout=15)
         self.assertIn("third", out)
         self.assertIn("queued behind 2 jobs", err)
         for p in procs:
-            p.wait(timeout=10)
+            self.assertEqual(p.wait(timeout=10), 0)
 
     def test_exit_code_and_job_count_reach_the_command(self):
         r = self.compute("run", "--class", "heavy", "--", "sh", "-c", "echo $COMPUTE_JOBS $COMPUTE_CLASS; exit 3")
@@ -481,6 +494,8 @@ class ComputeTests(ComputeCase):
         (self.home / "envs/work.sh").write_text("export FROM_PROFILE_ENV=1\n")
         legacy_helper = self.home / "jobs-root/bin/compute.py"
         legacy_helper.parent.mkdir(parents=True)
+        previous = legacy_helper.with_name("compute-resources-v1.py")
+        previous.write_text("running helper")
         legacy_helper.write_text("# helper used by older clients\n")
         r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj), "--",
                          sys.executable, "-c",
@@ -489,7 +504,8 @@ class ComputeTests(ComputeCase):
         self.assertTrue(lines[0].endswith("/jobs-root/jobs/work/myproj"), r.stderr)
         self.assertEqual(lines[1], "/opt/custom/bin 1")
         self.assertEqual(legacy_helper.read_text(), "# helper used by older clients\n")
-        self.assertEqual(legacy_helper.with_name("compute-resources-v1.py").read_bytes(), SCRIPT.read_bytes())
+        self.assertEqual(previous.read_text(), "running helper")
+        self.assertEqual(legacy_helper.with_name("compute-resources-v2.py").read_bytes(), SCRIPT.read_bytes())
 
     def test_auto_overflows_only_a_synced_job_when_local_slots_are_busy(self):
         holder = self.popen("run", "--class", "heavy", "--", "sleep", "4")
@@ -606,6 +622,172 @@ def rank(snaps, cls="moderate", latency=None, arch="any", work=None, sync=None, 
 
 def first(result):
     return result["order"][0]["host"] if result["order"] else None
+
+
+
+class AdmissionTests(unittest.TestCase):
+    def test_runner_pressure_reduces_available_capacity_without_stopping_workers(self):
+        machine = C.default_machine({"ci_units": 2, "adaptive": True})
+        facts = {"cpus": 16, "ci_workers": ["runner 1", "runner 2"]}
+        pools = {"shared": {"units": 7, "free": 5}}
+        host = C.build_snapshot("mbp", machine, facts, pools, [], None, C.default_config(), {})
+        self.assertIsNone(first(rank([host], "heavy")))
+        self.assertEqual(first(rank([host], "moderate")), "mbp")
+        self.assertEqual(pools["shared"]["free"], 5)
+
+    def test_wait_for_fast_host_is_bounded_and_respects_architecture(self):
+        a = snap("local", 2, 12, free=0)
+        a["running"] = [{"start": time.time(), "expected": 20, "weight": 2, "pool": "shared"}]
+        b = snap("mbp", 12, 16, speed=0.45, arch="x86_64")
+        job = {"work": 300, "class": "heavy", "latency": "interactive", "arch": "any", "sync": {}}
+        bal = dict(C.default_balance(), wait_seconds=45)
+        self.assertIsNone(first(C.rank_hosts(job, [a, b], bal)))
+        self.assertEqual(first(C.rank_hosts(dict(job, arch="x86_64"), [a, b], bal)), "mbp")
+        self.assertEqual(first(C.rank_hosts(dict(job, waited=46), [a, b], bal)), "mbp")
+        a["running"][0]["expected"] = 600
+        self.assertEqual(first(C.rank_hosts(job, [a, b], bal)), "mbp")
+
+    def test_urgent_job_can_pass_batch_but_an_aged_job_keeps_its_turn(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+            early = C.Waiter(root, "shared", {"since": time.time(), "priority": "background"})
+            late = C.Waiter(root, "shared", {"since": time.time(), "priority": "immediate"})
+            try:
+                self.assertEqual(late.ahead(), 0)
+                self.assertEqual(early.ahead(), 1)
+                early.update(since=time.time() - 1800)
+                self.assertEqual(late.ahead(), 1)
+                self.assertEqual(early.ahead(), 0)
+            finally:
+                early.close()
+                late.close()
+
+
+    def test_adaptive_ranking_penalizes_pressure_even_with_a_warm_history(self):
+        a = snap("local", 48, 12)
+        b = snap("mbp", 0, 16, speed=0.45)
+        job = {"class": "moderate", "latency": "interactive", "arch": "any", "work": 45,
+               "sync": {}, "predictions": {"local": 40, "mbp": 55}}
+        self.assertEqual(first(C.rank_hosts(job, [a, b], C.default_balance())), "mbp")
+
+    def test_memory_pressure_reduces_new_work_and_critical_blocks(self):
+        m = C.default_machine({"adaptive": True}, local=True)
+        def sample(level):
+            return C.build_snapshot("local", m, {"cpus": 8, "memory_pressure": level},
+                                    {"shared": {"units": 4, "free": 4}}, [], None, C.default_config(), {})
+        self.assertIsNone(first(rank([sample("critical")], "heavy")))
+        self.assertLess(sample("warning")["jobs"]["heavy"], sample("normal")["jobs"]["heavy"])
+        self.assertEqual(first(rank([sample("normal")], "heavy")), "local")
+
+
+class SchedulingTests(ComputeCase):
+    def test_reserve_is_enforced_at_final_slot_acquisition(self):
+        pool = self.pool("shared", 4)
+        first = pool.try_acquire(2, {"id": "one"}, reserve=1)
+        self.assertIsNotNone(first)
+        try:
+            self.assertIsNone(pool.try_acquire(2, {"id": "two"}, reserve=1))
+            third = pool.try_acquire(1, {"id": "three"}, reserve=1)
+            self.assertIsNotNone(third)
+            third.release()
+        finally:
+            first.release()
+
+    def test_adaptive_command_respects_thread_limit(self):
+        self.write_profile({"local": {"adaptive": True}})
+        self.set_loads(9, 0)
+        r = self.compute("run", "--class", "heavy", "--", "sh", "-c", "echo $COMPUTE_JOBS")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "3")
+
+    def test_dry_run_does_not_execute_or_sync(self):
+        result = self.home / "unexpected"
+        r = self.compute("run", "--class", "heavy", "--dry-run", "--sync", str(self.proj),
+                         "--", "touch", str(result))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("local", r.stdout)
+        self.assertFalse(result.exists())
+        self.assertFalse((self.home / "compute/jobs").exists())
+
+    def test_history_is_private_and_workload_specific(self):
+        cmd = ("run", "--class", "moderate", "--workload", "unit", "--project", "example")
+        for code in (0, 0, 0, 7):
+            r = self.compute(*cmd, "--", "sh", "-c", "exit " + str(code), "private-argument")
+            self.assertEqual(r.returncode, code, r.stderr)
+        r = self.compute("history", "--json")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("private-argument", r.stdout)
+        rows = json.loads(r.stdout)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["project"], "example")
+        self.assertEqual(rows[0]["rc"], 7)
+        self.assertIn("history", self.compute(*cmd, "--dry-run", "--", "true").stdout)
+        self.assertNotIn("history", self.compute(*cmd, "--dry-run", "--expect", "25", "--", "true").stdout)
+
+    def test_remote_timing_and_preflight_respect_project_environment(self):
+        env_dir = self.home / "compute/env"
+        env_dir.mkdir(parents=True)
+        (env_dir / "default.sh").write_text('test "$COMPUTE_DIRNAME" = myproj || exit 1\n')
+        (env_dir / "sample.sh").write_text('export PATH="$HOME/my-tools:$PATH"\n')
+        tool = self.home / "my-tools/broker-helper"
+        tool.parent.mkdir()
+        tool.write_text('#!/bin/sh\necho "$COMPUTE_HOST:$COMPUTE_JOBS"\n')
+        tool.chmod(0o755)
+        self.write_profile({"hosts": {HOST: {"python": sys.executable, "adaptive": True}}})
+        self.set_loads(0, 13)
+        r = self.compute("run", "--class", "heavy", "--sync", str(self.proj), "--project", "sample",
+                         "--require-tool", "broker-helper", "--where", HOST, "--", "broker-helper")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "builder:3")
+        row = json.loads(self.compute("history", "--json").stdout)[0]
+        self.assertEqual(row["host"], HOST)
+        self.assertEqual(row["threads"], 3)
+        self.assertGreater(row["sync"], 0)
+
+    def test_verified_resync_updates_equal_size_and_timestamp(self):
+        args = ("run", "--class", "moderate", "--sync", str(self.proj), "--where", HOST)
+        original = self.proj / "src/a.txt"
+        stamp = int(original.stat().st_mtime)
+        os.utime(original, (stamp, stamp))
+        initial = self.compute(*args, "--", "cat", "src/a.txt")
+        self.assertEqual(initial.stdout, "a", initial.stderr)
+        original.write_text("b")
+        os.utime(original, (stamp, stamp))
+        result = self.compute(*args, "--checksum", "--", "cat", "src/a.txt")
+        self.assertEqual(result.stdout, "b", result.stderr)
+
+    def test_priority_aging_releases_batch_reserve(self):
+        self.write_profile({"local": {"interactive_reserve": 2, "slots": {"shared": 2}},
+                            "hosts": {HOST: {"python": sys.executable}}})
+        a, b = snap("local", 1, 12, reserve=2, free=2), snap("mbp", 1, 16, free=0)
+        job = {"work": 120, "class": "heavy", "latency": "batch", "arch": "any",
+               "sync": {}, "waited": 900, "priority": "overnight"}
+        self.assertEqual(first(C.rank_hosts(job, [a, b], C.default_balance())), "local")
+        b["measuring"] = a["measuring"] = {"reason": "benchmark"}
+        self.assertIsNone(first(C.rank_hosts(job, [a, b], C.default_balance())))
+
+    def test_history_error_preserves_exit_code(self):
+        (self.state / "history.sqlite3").write_text("not a database")
+        r = self.compute("run", "--class", "moderate", "--", "sh", "-c", "exit 11")
+        self.assertEqual(r.returncode, 11, r.stderr)
+        self.assertIn("history unavailable", r.stderr)
+
+    def test_usage_distinguishes_wait_and_runtime(self):
+        r = self.compute("run", "--class", "moderate", "--project", "a", "--", "true")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = self.compute("usage", "--json", "--project", "a")
+        self.assertEqual(report.returncode, 0, report.stderr)
+        row = json.loads(report.stdout)[0]
+        self.assertEqual((row["jobs"], row["failures"], row["host"]), (1, 0, "local"))
+        self.assertIn("p95_queue", row)
+        self.assertIn("median_total", row)
+
+    def test_missing_remote_tool_does_not_transfer_or_execute(self):
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                         "--require-tool", "absent-test-tool-873", "--", "echo", "BAD")
+        self.assertEqual(r.returncode, 125, r.stderr)
+        self.assertIn("absent-test-tool-873", r.stderr)
+        self.assertNotIn("BAD", r.stdout)
+        self.assertFalse((self.home / "compute/jobs").exists())
 
 
 class PlacementTests(unittest.TestCase):

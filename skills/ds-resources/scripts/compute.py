@@ -21,6 +21,11 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
+import shutil
+import sqlite3
+import statistics
+from contextlib import closing
 import os
 import platform
 import re
@@ -34,6 +39,8 @@ import threading
 import time
 
 VERSION = 1
+AGING_SECONDS = 120
+PRIORITIES = ("immediate", "interactive", "background", "overnight")
 CLASSES = ("heavy", "moderate", "light")
 EXIT_BROKER = 125
 EXIT_BUSY, EXIT_MEASURING, EXIT_DIRBUSY, EXIT_ABORTED = 75, 76, 77, 78
@@ -58,6 +65,7 @@ def default_balance() -> dict:
         "local_bias": {"interactive": 0.8, "batch": 0.9},
         # Seconds of work on an idle speed-1.0 machine, used when --expect is not given.
         "work_seconds": {"light": 5, "moderate": 60, "heavy": 600},
+        "wait_seconds": 0,  # bounded preference for a busy host with known release times
         "sync_default_seconds": 10,       # first-time rsync estimate; later runs use the last measured time
         "cache_seconds": 5,               # how long a remote load sample is reused, across processes
         "recent_seconds": 90,             # recently started jobs' threads count against load until it catches up
@@ -76,6 +84,8 @@ def default_machine(entry: dict, local: bool = False) -> dict:
                  else {"heavy": 8, "moderate": 4, "light": 2}),
         "speed": 1.0,           # relative per-logical-CPU speed; a number, or "auto" to use `compute calibrate`
         "arch": None,           # arm64 | x86_64; local defaults to this machine, remotes to what the host reports
+        "adaptive": False,      # scale new jobs to CPU headroom
+        "ci_units": 0,          # units reserved per active CI worker
         "max_norm_load": None,  # optional: skip the machine above this load average / CPUs
         "interactive_reserve": 0,  # units batch jobs leave free for latency-sensitive ones
         "command_resources": {},  # command fragments mapped to exclusive resources on this host
@@ -152,8 +162,13 @@ def check_machine(where: str, m: dict, path: str) -> None:
     if sp != "auto" and (isinstance(sp, bool) or not isinstance(sp, (int, float)) or sp <= 0):
         die(f"profile {path}: {where}.speed must be a positive number or \"auto\"")
     m["arch"] = normalize_arch(m["arch"])
-    if m["max_norm_load"] is not None and not (isinstance(m["max_norm_load"], (int, float)) and m["max_norm_load"] > 0):
+    limit = m["max_norm_load"]
+    if limit is not None and not (type(limit) in (int, float) and math.isfinite(limit) and limit > 0):
         die(f"profile {path}: {where}.max_norm_load must be a positive number")
+    if type(m["ci_units"]) is not int or m["ci_units"] < 0 or type(m["adaptive"]) is not bool:
+        die(f"profile {path}: {where} needs nonnegative integer ci_units and boolean adaptive")
+    if any(type(m["jobs"].get(cls)) is not int or m["jobs"][cls] < 1 for cls in CLASSES):
+        die(f"profile {path}: {where}.jobs requires positive integer thread counts")
     rules = m["command_resources"]
     if not isinstance(rules, dict) or any(not fragment.strip() for fragment in rules):
         die(f"profile {path}: {where}.command_resources must map non-empty command fragments to resource names")
@@ -193,6 +208,9 @@ def load_config(profile_path: str | None = None) -> dict:
         if key not in cfg["balance"]:
             die(f"profile {path}: unknown balance field {key!r}")
         cfg["balance"][key] = {**cfg["balance"][key], **val} if isinstance(val, dict) else val
+    wait = cfg["balance"]["wait_seconds"]
+    if type(wait) not in (int, float) or not 0 <= wait <= 600:
+        die(f"profile {path}: balance.wait_seconds must be between 0 and 600")
     for name, entry in user.get("hosts", {}).items():
         safe_name(name, "host")
         cfg["hosts"][name] = default_host(dict(entry, name=name))
@@ -333,11 +351,14 @@ class Pool:
     def info_path(self, i: int) -> str:
         return os.path.join(self.root, f"{self.name}.{i}.info")
 
-    def try_acquire(self, weight: int, info: dict, inheritable: bool = True) -> Lease | None:
+    def try_acquire(self, weight: int, info: dict, inheritable: bool = True, reserve: int = 0) -> Lease | None:
         weight = min(weight, self.units)
         mutex = os.open(os.path.join(self.root, f"{self.name}.mutex"), os.O_CREAT | os.O_RDWR, 0o644)
         try:
             fcntl.flock(mutex, fcntl.LOCK_EX)
+            # Recheck under the pool mutex. Several schedulers can race on the same CI sample.
+            if reserve and self.holders().count(None) < weight + reserve:
+                return None
             got: list[tuple[int, int]] = []
             for i in range(self.units):
                 fd = os.open(self.lock_path(i), os.O_CREAT | os.O_RDWR, 0o644)
@@ -436,6 +457,14 @@ def try_resources(root: str, names: list[str], info: dict, inheritable: bool) ->
 # waiter queue (local FIFO per class); liveness == waiter holds a flock
 # --------------------------------------------------------------------------
 
+def queue_key(info: dict, name: str, now: float) -> tuple:
+    # Older clients without a priority keep their place. Ties use original FIFO order.
+    priority = info.get("priority")
+    level = PRIORITIES.index(priority) if priority in PRIORITIES else 0
+    age = int(max(0, now - info.get("since", now)) // AGING_SECONDS)
+    return max(0, level - age), name
+
+
 class Waiter:
     def __init__(self, root: str, pool: str, info: dict):
         self.dir = os.path.join(root, "queue", pool)
@@ -452,14 +481,16 @@ class Waiter:
             atomic_write_fd(self.fd, json.dumps(self.info))
 
     def ahead(self) -> int:
-        """Earlier live waiters that are really contending for local units (not pinned elsewhere or held back)."""
+        """Count live local competitors ahead of this job after priority aging."""
+        now = time.time()
+        key = queue_key(self.info, os.path.basename(self.path), now)
         n = 0
-        for name in sorted(os.listdir(self.dir)):
+        for name in os.listdir(self.dir):
             full = os.path.join(self.dir, name)
-            if full == self.path:
-                return n
-            if waiter_alive(full) and (read_json(full) or {}).get("contending", True):
-                n += 1
+            if full != self.path and waiter_alive(full):
+                other = read_json(full) or {}
+                if other.get("contending", True) and queue_key(other, name, now) < key:
+                    n += 1
         return n
 
     def close(self) -> None:
@@ -649,6 +680,17 @@ def _expand(path: str) -> str:
     return os.path.expanduser(path)
 
 
+def memory_pressure() -> str:
+    if sys.platform == "darwin":
+        try:
+            value = subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                                            text=True, timeout=1, stderr=subprocess.DEVNULL).strip()
+            return {"1": "normal", "2": "warning", "4": "critical"}.get(value, "unknown")
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "unknown"
+
+
 def machine_facts() -> dict:
     try:
         load = os.getloadavg()
@@ -686,6 +728,37 @@ def remote_command_resources(req: dict) -> dict:
     return rules
 
 
+def job_environment(req: dict, project: str, dirname: str, slot: str) -> tuple[dict, list]:
+    """Use the same environment and setup scripts during readiness checks and execution."""
+    base = _rbase()
+    env = dict(os.environ)
+    paths = [os.path.expanduser(p) for p in req.get("path_prepend", [])]
+    env["PATH"] = ":".join(paths + [env.get("PATH", "/usr/bin:/bin")])
+    env.update({
+        "COMPUTE_JOBS": str(req["jobs"]), "COMPUTE_CLASS": req["class"], "COMPUTE_HOST": req.get("host", "remote"),
+        "COMPUTE_PROJECT": project, "COMPUTE_DIRNAME": dirname, "COMPUTE_SLOT": slot,
+        "COMPUTE_JOBDIR": os.path.join(base, "jobs", project, dirname),
+        "CARGO_TARGET_DIR": os.path.join(base, "cargo", project, dirname),
+        "TMPDIR": os.path.join(base, "tmp", project, dirname),
+    })
+    env.setdefault("CARGO_BUILD_JOBS", str(req["jobs"]))
+    envdir = _expand(req.get("env_dir") or os.path.join(base, "env"))
+    env_files = [os.path.join(envdir, "default.sh"), os.path.join(envdir, project + ".sh")]
+    wrapper = ('set -a; while [ "$1" != "--" ]; do [ -f "$1" ] && . "$1"; shift; done; '
+               'shift; set +a; exec "$@"')
+    return env, ["/bin/bash", "-c", wrapper, "bash", *env_files, "--"]
+
+
+def remote_tools(req: dict) -> dict:
+    env, wrapper = job_environment(req, safe_name(req["project"], "project"), safe_name(req["dir"], "dir"), "probe")
+    script = 'for tool in "$@"; do type -P "$tool" >/dev/null || echo "$tool"; done'
+    check = subprocess.run([*wrapper, "/bin/bash", "-c", script, "bash", *req["tools"]],
+                           env=env, capture_output=True, text=True, timeout=10)
+    if check.returncode:
+        return {"error": "project environment failed"}
+    return {"missing": [tool for tool in req["tools"] if tool in check.stdout.splitlines()]}
+
+
 def remote_probe(req: dict) -> dict:
     base = _rbase()
     out: dict = {"hash": self_hash(), "home": _rhome(), "pools": {}, "running": []}
@@ -704,6 +777,8 @@ def remote_probe(req: dict) -> dict:
     out["measuring"] = read_json(_expand(marker)) if marker else None
     out["load"] = uptime_line()
     out.update(machine_facts())
+    if req.get("adaptive"):
+        out["memory_pressure"] = memory_pressure()
     try:
         ps = subprocess.run(["ps", "-axo", "pid,user,command"], capture_output=True, text=True, timeout=10).stdout
         out["ci_workers"] = [ln.strip()[:160] for ln in ps.splitlines() if pattern and pattern in ln]
@@ -830,6 +905,7 @@ def remote_run(req: dict) -> int:
             pool = Pool(os.path.join(base, "slots"), req["pool"], req["units"])
             info = {"id": job_id, "project": project, "dir": dirname, "class": cls,
                     "cmd": req.get("cmd", ""), "pid": os.getpid(), "start": time.time(), "host": "remote",
+                    "expected": req.get("expected"), "weight": req["weight"], "pool": req["pool"],
                     "threads": int(req.get("jobs", 1)), "resources": resources}
             if resources:
                 running = [holder for holder in pool.holders() if holder] if rules else []
@@ -840,7 +916,8 @@ def remote_run(req: dict) -> int:
                 if blocked is not None:
                     say("BUSY", {"reason": f"resource busy: {blocked}"})
                     return EXIT_BUSY
-            lease = pool.try_acquire(int(req["weight"]), info, inheritable=False)
+            lease = pool.try_acquire(int(req["weight"]), info, inheritable=False,
+                                     reserve=req.get("ci_reserved", 0))
             if lease is None:
                 say("BUSY", {"reason": "full", "running": [h for h in pool.holders() if h]})
                 return EXIT_BUSY
@@ -872,20 +949,8 @@ def remote_run(req: dict) -> int:
             say("ERROR", {"error": "cwd escapes job dir"})
             return EXIT_BROKER
         os.makedirs(cwd, exist_ok=True)
-        env = dict(os.environ)
-        env["PATH"] = ":".join([os.path.expanduser(p) for p in req.get("path_prepend", [])] + [env.get("PATH", "/usr/bin:/bin")])
-        env.update({
-            "COMPUTE_JOBS": str(req["jobs"]), "COMPUTE_CLASS": cls, "COMPUTE_HOST": req.get("host", "remote"),
-            "COMPUTE_PROJECT": project, "COMPUTE_DIRNAME": dirname, "COMPUTE_JOBDIR": jobdir,
-            "COMPUTE_SLOT": lease.label if lease else "light",
-            "CARGO_TARGET_DIR": cargo, "TMPDIR": tmpdir,
-        })
-        env.setdefault("CARGO_BUILD_JOBS", str(req["jobs"]))
-        envdir = _expand(req.get("env_dir") or os.path.join(base, "env"))
-        env_files = [os.path.join(envdir, "default.sh"), os.path.join(envdir, project + ".sh")]
-        wrapper = ('set -a; while [ "$1" != "--" ]; do [ -f "$1" ] && . "$1"; shift; done; '
-                   'shift; set +a; exec "$@"')
-        argv = ["/bin/bash", "-c", wrapper, "bash", *env_files, "--", *req["argv"]]
+        env, wrapper = job_environment(req, project, dirname, lease.label if lease else "light")
+        argv = [*wrapper, *req["argv"]]
 
         runs = os.path.join(base, "runs", job_id + ".json")
         artifacts = req.get("artifacts", [])
@@ -944,7 +1009,7 @@ def cmd_remote(argv: list[str]) -> int:
     _RROOT[0] = req.get("root", _RROOT[0])
     if sub == "run":
         return remote_run(req)
-    handlers = {"probe": remote_probe, "bench": remote_bench, "measure": remote_measure, "result": remote_result, "kill": remote_kill}
+    handlers = {"tools": remote_tools, "probe": remote_probe, "bench": remote_bench, "measure": remote_measure, "result": remote_result, "kill": remote_kill}
     if sub in handlers:
         print(json.dumps(handlers[sub](req)))
         return 0
@@ -968,7 +1033,8 @@ class Remote:
                          "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]
         self.base = h["root"].rstrip("/")
         # Older queued clients may still refresh their helper at bin/compute.py.
-        self.helper = self.base + "/bin/compute-resources-v1.py"
+        # Keep queued v1 clients from replacing a helper between the tool probe and GO.
+        self.helper = self.base + "/bin/compute-resources-v2.py"
         self.ready = False
 
     def ssh_argv(self, remote_cmd: str) -> list[str]:
@@ -1024,7 +1090,7 @@ class Remote:
         if not self.ensure_helper():
             return None
         return self.call("probe", self.req(pools=self.h["pools"], marker=self.h.get("measure_marker"),
-                                           busy_pattern=self.h.get("busy_pattern"),
+                                           busy_pattern=self.h.get("busy_pattern"), adaptive=self.h["adaptive"],
                                            command_resources=self.h["command_resources"]))
 
     def rsync_e(self) -> str:
@@ -1037,7 +1103,8 @@ class Remote:
             "pool": pool, "units": self.h["pools"].get(pool, 0), "weight": weight,
             "argv": ctx["argv"], "cmd": ctx["cmd"], "cwd_rel": ctx.get("cwd_rel", "."),
             "artifacts": ctx.get("artifacts", []),
-            "jobs": self.h["jobs"].get(ctx["class"], 4), "host": self.host,
+            "jobs": ctx["threads"], "expected": ctx["expected"], "host": self.host,
+            "ci_reserved": ctx["ci_reserved"],
             "marker": self.h.get("measure_marker"), "ignore_measure": ctx.get("ignore_measure", False),
             "path_prepend": self.h.get("path_prepend", []),
             "resources": ctx.get("resources", {}).get(self.host, []), "command_resources": self.h["command_resources"],
@@ -1135,6 +1202,7 @@ def run_remote(remote: Remote, ctx: dict, args) -> tuple[str, int, str]:
         jobdir = data["jobdir"]
         if ctx.get("on_ready"):
             ctx["on_ready"]()
+        ctx["queued"] = time.monotonic() - ctx["started"]
         log(f"{ctx['host']}: slot {data.get('slot')} held; syncing")
         if ctx.get("sync_dir"):
             started = time.time()
@@ -1148,6 +1216,7 @@ def run_remote(remote: Remote, ctx: dict, args) -> tuple[str, int, str]:
                 proc.stdin.close()
                 proc.wait()
                 return "error", EXIT_BROKER, f"source sync failed (rsync exit {rc}); job did not run"
+            ctx["sync_seconds"] = time.time() - started
             if ctx.get("state_root"):
                 record_sync(ctx["state_root"], sync_key(ctx["host"], ctx.get("project"), ctx.get("dirname")),
                             time.time() - started)
@@ -1222,6 +1291,7 @@ def fetch_result(remote: Remote, job_id: str) -> tuple[int | None, str]:
 def rsync_up(remote: Remote, ctx: dict, jobdir: str) -> int:
     src = ctx["sync_dir"].rstrip("/") + "/"
     cmd = ["rsync", "-a", "--delete", "--safe-links", "--timeout=120",
+           *(["--checksum"] if ctx.get("checksum") else []),
            *sync_filters(ctx["sync_dir"], ctx.get("includes", []), ctx.get("excludes", [])),
            "-e", remote.rsync_e(), src, f"{remote.h['ssh']}:{jobdir}/"]
     return subprocess.run(cmd).returncode
@@ -1266,7 +1336,7 @@ def deliver_artifacts(ctx: dict, rc: int, available: list[str], remote: Remote |
 
 def run_local_job(ctx: dict, lease: Lease | None, cfg: dict, resource_leases: list[Lease] | None = None) -> int:
     env = dict(os.environ)
-    jobs = cfg["local"]["jobs"].get(ctx["class"], 2)
+    jobs = ctx.get("threads", cfg["local"]["jobs"].get(ctx["class"], 2))
     env.update({"COMPUTE_JOBS": str(jobs), "COMPUTE_CLASS": ctx["class"], "COMPUTE_HOST": "local",
                 "COMPUTE_SLOT": lease.label if lease else "light"})
     env.setdefault("CARGO_BUILD_JOBS", str(jobs))
@@ -1378,13 +1448,27 @@ def build_snapshot(name: str, machine: dict, facts: dict, pools: dict, running: 
     load1 = float(facts.get("load1") or 0.0)
     recent = recent_threads(running, cfg["balance"], time.time())
     eff_load = load1 + recent
+    workers = len(facts.get("ci_workers", ()))
+    reserved = workers * machine.get("ci_units", 0)
+    jobs = machine["jobs"]
+    pressure = facts.get("memory_pressure", "unknown") if machine.get("adaptive") else "unknown"
+    if machine.get("adaptive"):
+        # Reduce new fan-out only. Never reconfigure a running job.
+        available = max(1, int(cpus - eff_load))
+        # Load average lags. Avoid reducing large compiles to a single thread after a busy minute.
+        jobs = dict(jobs)
+        for cls in ("heavy", "moderate"):
+            maximum = jobs[cls]
+            half = max(1, maximum // 2)
+            jobs[cls] = half if pressure == "warning" else min(maximum, max(2, available))
     return {
         "name": name, "local": name == "local", "down": down, "cpus": cpus, "load1": load1, "recent_threads": round(recent, 2),
         "norm_load": round(eff_load / cpus, 3), "arch": machine.get("arch") or normalize_arch(facts.get("arch")),
         "speed": speed, "speed_source": source, "pools": pools, "running": running, "measuring": measuring_marker,
         "resources": facts.get("resources", {}),
         "max_norm_load": machine.get("max_norm_load"), "reserve": machine.get("interactive_reserve", 0),
-        "jobs": machine["jobs"], "classes": machine["classes"],
+        "jobs": jobs, "classes": machine["classes"],
+        "memory_pressure": pressure, "ci_workers": workers, "ci_reserved": reserved,
         "free_cpu_capacity": round(max(0.0, cpus - eff_load) * speed, 2),
         "window": window_status(measuring_marker) if measuring_marker else None,
     }
@@ -1399,6 +1483,8 @@ def local_snapshot(root: str, cfg: dict) -> dict:
             used = sum(1 for h in p["holders"] if h)
             view[pname] = {"units": p["units"], "free": max(0, p["units"] - used - legacy_units(pools, cfg))}
     facts = machine_facts()
+    if cfg["local"]["adaptive"]:
+        facts["memory_pressure"] = memory_pressure()
     facts["resources"] = resource_holders(root, running, cfg["local"]["command_resources"])
     return build_snapshot("local", cfg["local"], facts, view, running, measuring(root, "local"), cfg, calibration(root))
 
@@ -1455,13 +1541,31 @@ def sync_key(host: str, project: str | None, dirname: str | None) -> str:
 
 def record_sync(root: str, key: str, seconds: float) -> None:
     path = os.path.join(root, "sync-times.json")
-    data = read_json(path) or {}
-    data[key] = round(seconds, 2)
-    atomic_write(path, data)
+    # Independent agents can finish uploading at the same time.
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = read_json(path) or {}
+        data[key] = round(seconds, 2)
+        atomic_write(path, data)
+
+
+def release_delay(sn: dict, pool: str, need: int, now: float) -> float | None:
+    """Only predict a release for running leases with an unexpired timing estimate."""
+    releases = []
+    for holder in sn["running"]:
+        if holder.get("pool") == pool and holder.get("expected"):
+            remaining = holder["start"] + holder["expected"] - now
+            if remaining > 0:
+                releases.append((remaining, holder["weight"]))
+    for delay, units in sorted(releases):
+        need -= units
+        if need <= 0:
+            return delay
+    return None
 
 
 def rank_hosts(job: dict, snaps: list[dict], bal: dict) -> dict:
-    """Pure placement decision.
+    """Rank eligible hosts using the snapshot and remaining lease times.
 
     job: class, latency (interactive|batch), arch (any|arm64|x86_64), work (seconds on an idle speed-1.0 host),
          ignore_measure, sync (host -> estimated rsync seconds).
@@ -1471,12 +1575,20 @@ def rank_hosts(job: dict, snaps: list[dict], bal: dict) -> dict:
     """
     cls, latency = job["class"], job["latency"]
     options = []
+    priority = job.get("priority", "background")
+    aged = job.get("waited", 0) >= max(1, PRIORITIES.index(priority)) * AGING_SECONDS
     for sn in snaps:
         pool, weight = sn["classes"].get(cls, [None, 0]) if cls != "light" else (None, 0)
         free = sn["pools"].get(pool, {}).get("free", 0) if pool else 0
+        ci = sn.get("ci_reserved", 0) if weight else 0
+        free = max(0, free - ci)
         threads = sn["jobs"].get(cls, 1)
         slowdown = max(1.0, (sn["load1"] + sn["recent_threads"] + threads) / sn["cpus"]) / sn["speed"]
-        finish = job["work"] * slowdown + (0 if sn["local"] else job["sync"].get(sn["name"], bal["sync_default_seconds"]))
+        estimate = job.get("predictions", {}).get(sn["name"])
+        # A measured runtime already includes host speed. Still charge current contention.
+        runtime = estimate * (slowdown * sn["speed"]) if estimate is not None else job["work"] * slowdown
+        sync = 0 if sn["local"] else job["sync"].get(sn["name"], bal["sync_default_seconds"])
+        finish = runtime + sync
         if sn["local"]:
             finish *= bal["local_bias"][latency]
         why = None
@@ -1488,15 +1600,23 @@ def rank_hosts(job: dict, snaps: list[dict], bal: dict) -> dict:
             why = "down"
         elif sn["measuring"] and not job.get("ignore_measure"):
             why = "measuring"
-        elif sn["max_norm_load"] and sn["norm_load"] > sn["max_norm_load"]:
+        elif sn.get("missing_tools"):
+            why = "tools"
+        elif weight and sn.get("memory_pressure") == "critical":
+            why = "memory"
+        elif weight and sn["max_norm_load"] and sn["norm_load"] > sn["max_norm_load"]:
             why = "load"
         elif blocked_resource:
             why = "resource"
         elif weight and free < weight:
-            why = "full"
-        held = bool(why in (None, "full") and weight and latency == "batch" and sn["reserve"]
+            why = "ci" if ci and sn["pools"][pool]["free"] >= weight else "full"
+        held = bool(not aged and why in (None, "full") and weight and latency == "batch" and sn["reserve"]
                     and free - weight < sn["reserve"])
-        options.append({"host": sn["name"], "finish": round(finish, 1), "slowdown": round(slowdown, 3), "why": why,
+        delay = None
+        if why == "full" and not ci and not job.get("ahead", 0):
+            delay = release_delay(sn, pool, weight - free, time.time())
+        options.append({"host": sn["name"], "ci_reserved": ci, "delay": delay, "history": estimate is not None,
+                        "expected": runtime + sync, "tools": sn.get("missing_tools", []), "finish": round(finish, 1), "slowdown": round(slowdown, 3), "why": why,
                         "resource": blocked_resource if why == "resource" else None,
                         "held_back": held, "free": free, "weight": weight, "load1": sn["load1"], "cpus": sn["cpus"],
                         "speed": sn["speed"], "norm_load": sn["norm_load"], "threads": threads})
@@ -1507,6 +1627,18 @@ def rank_hosts(job: dict, snaps: list[dict], bal: dict) -> dict:
             if not best > bal["batch_remote_ratio"] * o["finish"]:
                 o["why"] = "reserved"
     order = sorted((o for o in options if o["why"] is None), key=lambda o: o["finish"])
+    # Give a busy but faster machine a bounded head start. Never park on old,
+    # missing or overdue estimates, an ineligible host, or an unrelated queue.
+    budget = bal["wait_seconds"] - job.get("waited", 0)
+    if order and budget > 0:
+        for candidate in options:
+            delay = candidate["delay"]
+            if (candidate["why"] == "full" and delay is not None and delay <= budget
+                    and candidate["finish"] + delay + 2 < order[0]["finish"]):
+                for available in order:
+                    available["why"] = "deferred"
+                order = []
+                break
     contending = any(o["host"] == "local" and o["why"] in (None, "full") for o in options)
     return {"order": order, "options": options, "local_contending": contending}
 
@@ -1515,9 +1647,106 @@ def explain(job: dict, ranking: dict, chosen: str) -> str:
     parts = []
     for o in sorted(ranking["options"], key=lambda o: o["finish"]):
         note = "" if o["why"] is None else f" [{o['why']}]"
+        if o["history"]:
+            note += " [history]"
+        if o["delay"] is not None:
+            note += f" [release ~{o['delay']:.0f}s]"
+        if o["tools"]:
+            note += " [missing " + ", ".join(o["tools"]) + "]"
         parts.append(f"{o['host']} ~{o['finish']:g}s (load {o['load1']:.1f}/{o['cpus']}, speed {o['speed']:g}, "
-                     f"{o['free']} free units){note}")
+                     f"{o['free']} free units, {o['threads']} threads){note}")
     return f"{job['class']}/{job['latency']} -> {chosen}: " + "; ".join(parts)
+
+
+def history_path(root: str) -> str:
+    return os.path.join(root, "history.sqlite3")
+
+
+def record_result(ctx: dict, rc: int) -> int:
+    """Telemetry is best effort. Never replace a command result or persist its arguments."""
+    now = time.time()
+    elapsed = time.monotonic() - ctx["started"]
+    duration = max(0, elapsed - ctx["queued"] - ctx.get("sync_seconds", 0))
+    try:
+        with closing(sqlite3.connect(history_path(ctx["state_root"]), timeout=1)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                finished REAL, project TEXT, workload TEXT, workspace TEXT, class TEXT,
+                host TEXT, threads INTEGER, queued REAL, sync REAL, duration REAL, rc INTEGER)""")
+            db.execute("CREATE INDEX IF NOT EXISTS by_time ON jobs(finished)")
+            db.execute("CREATE INDEX IF NOT EXISTS by_task ON jobs(workspace, workload, class, finished)")
+            db.execute("DELETE FROM jobs WHERE finished < ?", (now - 30 * 86400,))
+            db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                       (now, ctx["label"], ctx["workload"], ctx["workspace"], ctx["class"], ctx["host"],
+                        ctx["threads"], round(ctx["queued"], 3), round(ctx.get("sync_seconds", 0), 3),
+                        round(duration, 3), rc))
+    except sqlite3.Error as exc:
+        log(f"history unavailable: {exc}")
+    return rc
+
+
+def predictions(ctx: dict) -> dict:
+    """Use recent successful timings from the same working tree and host as a cache affinity signal."""
+    path = history_path(ctx["state_root"])
+    if not os.path.exists(path):
+        return {}
+    samples = {}
+    try:
+        with closing(sqlite3.connect(path, timeout=0.2)) as db:
+            rows = db.execute("""SELECT host, duration FROM jobs WHERE workspace=? AND workload=?
+                              AND class=? AND finished>? AND rc=0 ORDER BY finished DESC LIMIT 100""",
+                              (ctx["workspace"], ctx["workload"], ctx["class"], time.time() - 7 * 86400))
+            for host, duration in rows:
+                samples.setdefault(host, []).append(duration)
+    except sqlite3.Error:
+        return {}
+    return {h: max(1.0, statistics.median(values[:9])) for h, values in samples.items() if len(values) >= 3}
+
+
+def cmd_history(args) -> int:
+    path = history_path(state_root(load_config()))
+    rows = []
+    if os.path.exists(path):
+        try:
+            with closing(sqlite3.connect(path, timeout=1)) as db:
+                db.row_factory = sqlite3.Row
+                rows = [dict(r) for r in db.execute("""SELECT finished, project, workload, class, host, threads,
+                        queued, sync, duration, rc FROM jobs WHERE finished >= ?
+                        AND (? IS NULL OR project=?) ORDER BY finished DESC, rowid DESC LIMIT ?""",
+                        (time.time() - 30 * 86400, args.project, args.project, args.limit))]
+        except sqlite3.Error as exc:
+            die(f"history unavailable: {exc}")
+    if args.cmd == "usage":
+        groups = {}
+        for row in rows:
+            groups.setdefault((row["project"], row["host"]), []).append(row)
+        summary = []
+        for (project, host), batch in sorted(groups.items()):
+            waits = sorted(r["queued"] for r in batch)
+            totals = [r["queued"] + r["sync"] + r["duration"] for r in batch]
+            summary.append(dict(project=project, host=host, jobs=len(batch),
+                                failures=sum(r["rc"] != 0 for r in batch),
+                                p95_queue=waits[math.ceil(len(waits) * .95) - 1],
+                                median_total=round(statistics.median(totals), 3),
+                                sync=round(sum(r["sync"] for r in batch), 3)))
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(f"Last {len(rows)} completed jobs in 30 days")
+            for item in summary:
+                print("{project} on {host}: {jobs} jobs, {failures} failed, p95 wait {p95_queue:g}s, "
+                      "median total {median_total:g}s, sync {sync:g}s".format(**item))
+        return 0
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    elif not rows:
+        print("No completed jobs recorded.")
+    else:
+        print("Finished          Host  Project / workload  Threads  Queue  Sync  Run  Exit")
+        for row in rows:
+            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(row["finished"]))
+            print(f"{stamp}  {row['host']}  {row['project']}/{row['workload']}  {row['threads']}  "
+                  f"{row['queued']:g}s  {row['sync']:g}s  {row['duration']:g}s  {row['rc']}")
+    return 0
 
 
 def record_decision(root: str, entry: dict) -> None:
@@ -1556,6 +1785,14 @@ def wait_message(job: dict, ranking: dict, running: int, ahead: int) -> str:
             notes.append(f"{o['host']} unreachable")
         elif o["why"] == "load":
             notes.append(f"{o['host']} load too high")
+        elif o["why"] == "memory":
+            notes.append(f"{o['host']} memory pressure critical")
+        elif o["why"] == "ci":
+            notes.append(f"{o['host']} capacity reserved for CI")
+        elif o["why"] == "deferred":
+            notes.append(f"deferring {o['host']} for a faster host")
+        elif o["why"] == "tools":
+            notes.append(f"{o['host']} missing {', '.join(o['tools'])}")
         elif o["why"] == "reserved":
             notes.append(f"{o['host']} keeps its interactive reserve free")
         elif o["why"] == "resource":
@@ -1583,10 +1820,21 @@ def cmd_run(args, rest: list[str]) -> int:
             resource = safe_name(args.resource, "resource")
         except ValueError as exc:
             die(str(exc), 2)
+    if args.expect is not None and (not math.isfinite(args.expect) or args.expect <= 0):
+        die("--expect must be positive finite seconds", 2)
+    try:
+        for tool in args.require_tool:
+            safe_name(tool, "tool")
+        if args.workload:
+            safe_name(args.workload, "workload")
+    except ValueError as exc:
+        die(str(exc), 2)
     where = args.where
     sync_dir = os.path.abspath(args.sync) if args.sync else None
     if sync_dir and not os.path.isdir(sync_dir):
         die(f"--sync {args.sync}: not a directory", 2)
+    if args.checksum and not sync_dir:
+        die("--checksum requires --sync DIR", 2)
     if args.artifacts and not sync_dir:
         die("--artifacts requires --sync DIR", 2)
     if args.artifacts_dir and not args.artifacts:
@@ -1636,17 +1884,35 @@ def cmd_run(args, rest: list[str]) -> int:
         "host": None,
         "cwd_rel": cwd_rel, "includes": args.include or [], "excludes": args.exclude or [],
         "ignore_measure": args.ignore_measure, "state_root": root,
-        "resources": resources,
+        "resources": resources, "checksum": args.checksum,
     }
-    proj_label = project or os.path.basename(os.getcwd())
+    proj_label = project or args.project or os.path.basename(os.getcwd())
+    key = [proj_label, os.path.realpath(sync_dir or os.getcwd()), dirname, cwd_rel]
+    ctx.update(started=time.monotonic(), label=proj_label,
+               workspace=hashlib.sha256(json.dumps(key).encode()).hexdigest(),
+               workload=args.workload or hashlib.sha256(json.dumps(rest).encode()).hexdigest()[:16],
+               queued=0.0)
+    if args.require_tool and "local" in allowed and cls == "light":
+        missing = [t for t in args.require_tool if not shutil.which(t)]
+        if missing:
+            die("local missing " + ", ".join(missing))
     if cls == "light" and "local" in allowed and local_ok:
+        if args.dry_run:
+            print("light -> local (unmetered)")
+            return 0
         return run_local_job(ctx, None, cfg)
 
     latency = args.latency or ("batch" if cls == "heavy" else "interactive")
+    priority = args.priority or ("background" if latency == "batch" else "interactive")
+    if args.priority and not args.latency:
+        latency = "interactive" if priority in ("immediate", "interactive") else "batch"
     sync_times = read_json(os.path.join(root, "sync-times.json")) or {}
-    job = {"class": cls, "latency": latency, "arch": arch, "ignore_measure": args.ignore_measure, "resources": resources,
+    job = {"class": cls, "latency": latency, "arch": arch, "ignore_measure": args.ignore_measure,
+           "priority": priority, "resources": resources,
+           "predictions": {} if args.expect else predictions(ctx),
            "work": float(args.expect or bal["work_seconds"][cls]),
-           "sync": {h: sync_times.get(sync_key(h, project, dirname), bal["sync_default_seconds"]) for h in remote_allowed}}
+           "sync": {h: sync_times.get(sync_key(h, project, dirname), bal["sync_default_seconds"]) if sync_dir else 0
+                    for h in remote_allowed}}
     pool_name, weight = cfg["local"]["classes"].get(cls, [None, 0]) if cls != "light" else (None, 0)
     pool = Pool(os.path.join(root, "slots"), pool_name, cfg["local"]["slots"][pool_name]) if pool_name else None
     remotes: dict = {}
@@ -1665,13 +1931,15 @@ def cmd_run(args, rest: list[str]) -> int:
     busy_until: dict[str, float] = {}
     last_msg = None
     unreachable_warned = set()
+    tool_checks = {}
     lease = None
     resource_leases = []
     try:
         while True:
-            if "local" in allowed and pool and held["waiter"] is None:
+            if not args.dry_run and "local" in allowed and pool and held["waiter"] is None:
                 held["waiter"] = Waiter(root, pool_name, {"pid": os.getpid(), "project": proj_label, "cmd": ctx["cmd"],
-                                                          "since": time.time(), "class": cls, "weight": weight,
+                                                          "since": t0, "priority": priority,
+                                                          "class": cls, "weight": weight,
                                                           "contending": True})
             snaps = []
             for h in allowed:
@@ -1682,7 +1950,37 @@ def cmd_run(args, rest: list[str]) -> int:
                     if busy_until.get(h, 0) > time.time() and sn["pools"].get(cfg["hosts"][h]["classes"].get(cls, [""])[0]):
                         sn["pools"] = {k: dict(v, free=0) for k, v in sn["pools"].items()}
                     snaps.append(sn)
+            if args.require_tool:
+                for sn in snaps:
+                    name = sn["name"]
+                    if sn["down"] or (sn["measuring"] and not args.ignore_measure):
+                        continue
+                    if name not in tool_checks:
+                        if sn["local"]:
+                            tool_checks[name] = [t for t in args.require_tool if not shutil.which(t)]
+                        else:
+                            client = remotes.setdefault(name, Remote(cfg, name, root))
+                            req = client.req(tools=args.require_tool, project=project, dir=dirname,
+                                             host=name, jobs=sn["jobs"][cls], **{"class": cls},
+                                             path_prepend=client.h["path_prepend"])
+                            checked = client.call("tools", req) if client.ensure_helper() else None
+                            if not checked or "missing" not in checked:
+                                log(f"{name}: tool probe failed before sync")
+                                tool_checks[name] = ["environment-unavailable"]
+                            else:
+                                tool_checks[name] = checked["missing"]
+                    sn["missing_tools"] = tool_checks[name]
+            job["waited"] = time.monotonic() - ctx["started"]
+            job["ahead"] = held["waiter"].ahead() if held["waiter"] and bal["wait_seconds"] else 0
             ranking = rank_hosts(job, snaps, bal)
+            if args.dry_run:
+                selected = ranking["order"][0]["host"] if ranking["order"] else "(queue)"
+                print(explain(job, ranking, selected))
+                return 0
+            if any(o["why"] == "tools" for o in ranking["options"]) and all(
+                    o["why"] in ("tools", "down", "arch") for o in ranking["options"]):
+                drop_waiter()
+                die(explain(job, ranking, "(unavailable)"))
             if arch != "any" and all(o["why"] == "arch" for o in ranking["options"]):
                 die(f"no eligible host has --arch {arch}", 2)
             if explicit_host and any(o["host"] == explicit_host and o["why"] == "down" for o in ranking["options"]):
@@ -1696,16 +1994,19 @@ def cmd_run(args, rest: list[str]) -> int:
             if held["waiter"] is not None:
                 held["waiter"].update(contending=ranking["local_contending"])
             for opt in ranking["order"]:
+                ctx.update(threads=opt["threads"], expected=opt["expected"], ci_reserved=opt["ci_reserved"])
                 if opt["host"] == "local":
                     w = held["waiter"]
                     if pool is None or w is None or args.ignore_measure or w.ahead() == 0:
+                        info.update(start=time.time(), expected=opt["expected"], pool=pool_name,
+                                    weight=weight, threads=opt["threads"])
                         resource_leases, blocked = try_resources(root, resources["local"], info, inheritable=True)
                         if blocked is not None:
                             opt.update(why="resource", resource=blocked)
                             if w:
                                 w.update(contending=False)
                             continue
-                        lease = pool.try_acquire(weight, info) if pool else None
+                        lease = pool.try_acquire(weight, info, reserve=opt["ci_reserved"]) if pool else None
                         if lease and not args.ignore_measure and measuring(root, "local"):
                             lease.release()  # a window opened between the check and the take
                             lease = None
@@ -1725,7 +2026,7 @@ def cmd_run(args, rest: list[str]) -> int:
                                            "chosen": opt["host"], "why": explain(job, ranking, opt["host"])})
                     if detail and rc != 0:
                         log(detail)
-                    return rc
+                    return record_result(ctx, rc)
                 if status == "unreachable":
                     atomic_write(os.path.join(root, "load", f"{opt['host']}.json"),
                                  {"ts": time.time(), "data": None, "down_until": time.time() + float(bal["down_seconds"])})
@@ -1764,12 +2065,14 @@ def cmd_run(args, rest: list[str]) -> int:
     if waited >= 1 and lease:
         log(f"waited {fmt_secs(waited)} for a {cls} slot; running locally ({lease.label})")
     try:
-        return run_local_job(ctx, lease, cfg, resource_leases)
+        ctx.update(host="local", queued=time.monotonic() - ctx["started"])
+        rc = run_local_job(ctx, lease, cfg, resource_leases)
     finally:
         if lease:
             lease.release()
         for resource_lease in reversed(resource_leases):
             resource_lease.release()
+    return record_result(ctx, rc)
 
 
 # --------------------------------------------------------------------------
@@ -1821,6 +2124,10 @@ def print_host(name: str, sn: dict, root: str) -> None:
           f"{', incl. ' + format(sn['recent_threads'], 'g') + ' recent threads' if sn['recent_threads'] else ''}), "
           f"speed {sn['speed']:g} [{sn['speed_source']}], arch {sn['arch']}")
     print(f"  effective free capacity {sn['free_cpu_capacity']:g} (free cpus x speed); {pools}")
+    if sn["memory_pressure"] != "unknown":
+        print(f"  memory pressure: {sn['memory_pressure']}, new job threads: {sn['jobs']}")
+    if sn["ci_workers"]:
+        print(f"  CI workers: {sn['ci_workers']}, reserved units: {sn['ci_reserved']}")
     if sn["measuring"]:
         print(f"  MEASURING: {describe_window(sn['measuring'])}")
     for resource, holder in sorted(sn["resources"].items()):
@@ -2118,6 +2425,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--class", dest="cls", choices=CLASSES, required=True)
     r.add_argument("--where", default="auto", help="auto, local, or a host name from the profile's compute.hosts")
     r.add_argument("--host", help="host used for auto overflow (default from config)")
+    r.add_argument("--checksum", action="store_true", help="compare file contents for rsync even when timestamps match")
     r.add_argument("--sync", metavar="DIR", help="portable job: rsync DIR to the remote host when it runs there")
     r.add_argument("--artifacts", nargs="+", metavar="PATH", help="paths relative to --sync DIR to copy back")
     r.add_argument("--artifacts-dir", metavar="DIR", help="destination for returned paths (default: --sync DIR)")
@@ -2132,8 +2440,18 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--latency", choices=["interactive", "batch"],
                    help="interactive: an agent waits on the result, prefer the fastest host (default for moderate and light); "
                         "batch: long work that may go to the slower host when the fast one is busy (default for heavy)")
+    r.add_argument("--workload", type=str, help="stable task label for learning host-specific runtimes")
+    r.add_argument("--priority", choices=PRIORITIES, help="queue priority, ages toward immediate")
+    r.add_argument("--dry-run", action="store_true", help="show placement without reserving slots or sending source")
+    r.add_argument("--require-tool", action="append", default=[], help="check executable availability before sync")
     r.add_argument("--expect", type=float, metavar="SECONDS", help="expected runtime on an idle fast host (placement hint)")
     r.add_argument("--no-fallback", action="store_true", help="fail instead of falling back when the host is unreachable")
+    history = sub.add_parser("history", help="recent completion times, queue delays and exit codes")
+    usage = sub.add_parser("usage", help="summarize up to 30 days of job timings by project and host")
+    for report, limit in ((history, 20), (usage, 10000)):
+        report.add_argument("--project")
+        report.add_argument("--json", action="store_true")
+        report.add_argument("--limit", type=int, default=limit)
     s = sub.add_parser("status", help="slots, queue, measurement windows and load on both Macs")
     s.add_argument("--json", action="store_true")
     b = sub.add_parser("balance", help="per-host load, running jobs, and where a new job would be placed")
@@ -2169,6 +2487,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "run":
         return cmd_run(args, rest)
+    if args.cmd in ("history", "usage"):
+        if not 1 <= args.limit <= 10000:
+            die("--limit must be 1 to 10000", 2)
+        return cmd_history(args)
     if args.cmd == "status":
         return cmd_status(args)
     if args.cmd == "balance":

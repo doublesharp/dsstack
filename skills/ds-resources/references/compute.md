@@ -17,11 +17,22 @@ Each host (the local machine included) has a pool of slot **units**; a heavy job
 - `work` is the expected runtime on an idle speed-1.0 host: `--expect SECONDS`, else `balance.work_seconds` (light 5, moderate 60, heavy 600). Remote hosts add `sync`: the last measured rsync time for that job directory, else `balance.sync_default_seconds`, so small jobs stay local.
 - The local estimate is multiplied by `balance.local_bias` (0.8 interactive, 0.9 batch), so near-ties go local.
 - **`--latency interactive|batch`** (default interactive for moderate and light, batch for heavy). Interactive work, which an agent is waiting on, takes the fastest estimate. Batch work (full suites, fuzz campaigns, proofs, overnight sweeps, toolchain builds) leaves a host's `interactive_reserve` units free for interactive jobs, so it moves to the other host when the fast one is busy; the reserve is waived when the other host is `balance.batch_remote_ratio` (6) times slower or unusable.
-- **`--arch any|arm64|x86_64`** (default any) restricts the job to hosts of that CPU architecture (`arch` in the profile; the local machine's is detected). A job pinned to another host's architecture needs `--sync`. Use `--arch` rather than naming a host so the broker can still balance among matching hosts. `--where HOST` and `--where local` pin a job regardless of load.
+- **`--arch any|arm64|x86_64`** (default any) restricts the job to hosts of that CPU architecture (`arch` in the profile; the local machine's is detected). A job pinned to another host's architecture needs `--sync`. Use `--arch` rather than naming a host so the broker can still balance among matching hosts. `--where HOST` and `--where local` constrain placement to that host. Its admission limits still apply.
 - An optional `max_norm_load` per host removes it while load per CPU is above that value.
 - A host in a measurement window, or unreachable (retried after `balance.down_seconds`), is skipped; other hosts keep working.
 
 `compute balance` shows each host's load (raw and per CPU), speed, free capacity (free CPUs times speed), running jobs with their thread counts, and where a new heavy/batch, moderate/interactive, and heavy/interactive job would go and why. `compute status` shows the same hosts plus queues and the last placements (also in the state directory's `placements.jsonl`).
+
+## Scheduling repeated work
+
+Give a repeated task a stable, non-sensitive label such as `--workload rust-test`. Without a label, the scheduler hashes the argument list. After three successful runs within seven days on the same host, workspace, workload and class, the median of up to nine recent successes replaces the default runtime for that host. This captures the effects of warm builds indirectly. Current CPU contention and synchronization still count. Use `--expect` to override history.
+
+Use `--dry-run` on a run command to see the placement decision before queue contention. This probes configured hosts and can refresh the helper, but sends no workspace or job. Repeat `--require-tool NAME` for installed tools on PATH. This check sources remote project environment files before transfer, so use it with repeatable environment scripts. A missing tool excludes a host. Use `--checksum` with `--sync` to catch equal-size edits with unchanged timestamps at the cost of reading more data.
+
+- Set `adaptive` on a host to scale new moderate and heavy jobs to CPU headroom, with a floor of two threads unless configured lower. macOS memory warnings halve the configured maximum. Critical memory pressure pauses admission. An unavailable memory reading leaves CPU controls in effect.
+- On a remote host, set `ci_units` to reserve that many pool units for each visible process matching `busy_pattern`. Workers hidden in VMs contribute to host load but may be invisible to process matching. The broker leaves CI processes alone.
+- Set `balance.wait_seconds` from 0 (default) to 600. When running leases predict a faster finish by waiting briefly for a full host, the scheduler may defer an available alternative for at most that interval from submission. Unknown and expired release times do not trigger a wait. Other constraints may still queue work.
+- `compute history` lists recent completions. `compute usage` groups elapsed time, 95th percentile wait, sync time, and failures by host and project. Both accept `--project`, `--json`, and `--limit` up to 10000. The local SQLite history in the shared state directory drops rows older than 30 days on writes. It stores labels and timings without raw command arguments. Queue time includes setup through worker admission, and runtime includes artifact delivery. Local light commands bypass the queue and history.
 
 ## Choosing a class
 
@@ -36,12 +47,15 @@ compute run --class moderate --sync . --arch x86_64 -- pnpm test      # any host
 compute run --class heavy --latency batch --expect 7200 --sync . -- ./fuzz.sh
 compute status [--json]
 compute balance [--arch A] [--json]
+compute run --dry-run --class moderate --sync . --require-tool cargo --workload rust-check -- cargo check
+compute history --limit 10
+compute usage --json
 compute check-profile PATH
 compute calibrate [--host HOST]
 compute measure begin --host HOST --reason "baseline" --wait 1800     # later: compute measure end --host HOST
 ```
 
-- **Queueing:** local jobs wait first-in, first-out per pool (a job pinned elsewhere or held back is not counted ahead of anyone) and prints `queued behind N jobs`, then `waited Ns`. Ctrl-C or TERM releases the slot and signals the job's process group. If the broker itself is killed, the job keeps its slot until it exits.
+- **Queueing:** Local waiters use `--priority immediate|interactive|background|overnight`, with FIFO ties. Interactive latency defaults to interactive priority and batch to background. An explicit priority sets the corresponding latency unless overridden. Each two minutes of waiting promotes a job one level. Fully aged batch jobs can use the interactive reserve. Architecture, capacity, CI, resource locks, and measurement windows still apply. Ctrl-C or TERM releases the slot and signals the job's process group. If the broker itself is killed, the job keeps its slot until it exits.
 - **Where a job runs:** `--where auto` (default) uses Placement above; without `--sync` a job can only run locally. `--where local` never leaves this machine. `--where HOST` waits for that host's slot and falls back to the local queue if the host is unreachable, unless `--no-fallback`. Light jobs run locally unless `--arch` requires another host.
 - **Portable jobs** can run on a different CPU architecture. Use `--arch` for native binaries. Let the job shell expand `COMPUTE_JOBS` after placement.
 - **Artifacts:** `--artifacts` names output paths relative to `--sync DIR`. Pick fresh paths. Set `OUTPUT` to a disposable directory and use `--artifacts-dir "$OUTPUT"` to collect them there, preserving relative paths. The default destination is `DIR`. On local runs the command writes its outputs before collection, so use a disposable source directory if needed. The broker collects available outputs even on job failure. Missing, unchanged, linked, or uncopyable files cause a delivery error. The command's nonzero exit takes precedence, otherwise delivery failure exits 125. Check the result before retrying the command.
