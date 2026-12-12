@@ -679,6 +679,51 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(first(rank([sample("normal")], "heavy")), "local")
 
 
+class AdoptionTests(ComputeCase):
+    def test_caps_worker_pools_on_both_hosts_after_environment_setup(self):
+        self.write_profile({"hosts": {HOST: {"python": sys.executable, "jobs": {"moderate": 4}}},
+                            "job_limits": {"myproj": {"EXAMPLE_WORKERS": 3}}})
+        self.env.update(CARGO_BUILD_JOBS="99", RUST_TEST_THREADS="1", RAYON_NUM_THREADS="0", VITEST_MAX_WORKERS="99")
+        envdir = self.home / "compute/env"
+        envdir.mkdir(parents=True)
+        (envdir / "default.sh").write_text("export CARGO_BUILD_JOBS=16 COMPUTE_JOBS=30 EXAMPLE_WORKERS=8\n")
+        for host in ("local", HOST):
+            r = self.compute("run", "--class", "moderate", "--where", host, "--sync", str(self.proj),
+                             "--", "sh", "-c", 'echo "$COMPUTE_JOBS $CARGO_BUILD_JOBS $RUST_TEST_THREADS '
+                             '$RAYON_NUM_THREADS $EXAMPLE_WORKERS $VITEST_MAX_WORKERS"')
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "4 4 1 4 3 4")
+        r = self.compute("run", "--class", "moderate", "--where", "local", "--", "sh", "-c",
+                         'echo "$EXAMPLE_WORKERS"')
+        self.assertEqual(r.stdout.strip(), "")
+
+    def test_project_and_workload_labels_do_not_record_arguments(self):
+        for flag in ("private-one", "private-two"):
+            r = self.compute("run", "--class", "moderate", "--where", "local", "--sync", str(self.proj / "src"),
+                             "--", "sh", "-c", "true", flag)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(self.compute("history", "--json").stdout)
+        self.assertEqual([row["project"] for row in rows], ["myproj", "myproj"])
+        self.assertNotEqual(rows[0]["workload"], rows[1]["workload"])
+        for row in rows:
+            self.assertRegex(row["workload"], r"^sh-[0-9a-f]{16}$")
+        self.assertTrue(C.workload_label(["cargo", "test", "private"]).startswith("cargo-test-"))
+        self.assertNotIn("private", C.workload_label(["/private/binary", "private"]))
+
+    def test_checks_direct_tools_before_sync(self):
+        (self.home / "compute/env").mkdir(parents=True)
+        (self.home / "compute/env/default.sh").write_text("export PATH=/nonexistent\n")
+        r = self.compute("run", "--class", "moderate", "--where", HOST, "--sync", str(self.proj),
+                         "--dry-run", "--", "cargo", "test")
+        self.assertIn("missing cargo", r.stderr + r.stdout)
+        self.assertFalse((self.home / "compute/jobs/work/myproj").exists())
+
+    def test_invalid_job_limit_is_rejected(self):
+        for key, value in (("PATH", 2), ("TEST_JOBS", 0), ("TEST_JOBS", True)):
+            self.write_profile({"job_limits": {"myproj": {key: value}}})
+            self.assertIn("job_limits", self.compute("status").stderr)
+
+
 class SchedulingTests(ComputeCase):
     def test_reserve_is_enforced_at_final_slot_acquisition(self):
         pool = self.pool("shared", 4)

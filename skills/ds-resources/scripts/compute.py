@@ -195,12 +195,22 @@ def load_config(profile_path: str | None = None) -> dict:
     user = profile.get("compute", {}) if isinstance(profile, dict) else {}
     if not isinstance(user, dict):
         die(f"profile {path}: compute must be an object")
-    allowed = {"state", "default_host", "hosts", "local", "balance", "poll_seconds", "remote_poll_seconds"}
+    allowed = {"state", "default_host", "hosts", "local", "balance", "job_limits", "poll_seconds", "remote_poll_seconds"}
     if user.keys() - allowed:
         die(f"profile {path}: unknown compute fields {sorted(user.keys() - allowed)}")
     for key in ("state", "default_host", "poll_seconds", "remote_poll_seconds"):
         if key in user:
             cfg[key] = user[key]
+    cfg["job_limits"] = user.get("job_limits", {})
+    if not isinstance(cfg["job_limits"], dict):
+        die(f"profile {path}: compute.job_limits must be an object")
+    for repo, limits in cfg["job_limits"].items():
+        if not NAME_RE.fullmatch(repo) or not isinstance(limits, dict):
+            die(f"profile {path}: invalid job_limits for {repo!r}")
+        for var, cap in limits.items():
+            if (not re.fullmatch(r"[A-Z][A-Z0-9_]*_(JOBS|WORKERS|THREADS)", var)
+                    or var.startswith("COMPUTE_") or type(cap) is not int or cap < 1):
+                die(f"profile {path}: invalid job_limits entry {repo}.{var}")
     if "local" in user:
         cfg["local"] = default_machine(user["local"], local=True)
         cfg["local"]["jobs"] = {**default_machine({}, local=True)["jobs"], **user["local"].get("jobs", {})}
@@ -636,6 +646,34 @@ def measuring(root: str, host: str) -> dict | None:
 # project / directory naming
 # --------------------------------------------------------------------------
 
+# Only known tool and action names can appear in persistent history.
+BUILD_TOOLS = frozenset("cargo cmake ctest docker forge go gradle make ninja node npm pnpm python3 "
+                        "pytest swift xcodebuild yarn".split())
+ACTIONS = frozenset("build check test clippy nextest lint verify coverage run fmt install".split())
+
+
+def workload_label(argv: list[str]) -> str:
+    digest = hashlib.sha256(json.dumps(argv).encode()).hexdigest()[:16]
+    tool = os.path.basename(argv[0])
+    if tool not in BUILD_TOOLS and tool not in ("sh", "bash", "zsh"):
+        return digest
+    action = "-" + argv[1] if len(argv) > 1 and argv[1] in ACTIONS else ""
+    return f"{tool}{action}-{digest}"
+
+
+def checkout_name(directory: str) -> str | None:
+    """Report the checkout, even from a subpackage. Leave remote sync/env keys alone."""
+    path = os.path.realpath(directory)
+    worktrees = os.path.expanduser("~/Workspaces/worktrees/")
+    if path.startswith(worktrees):
+        return path[len(worktrees):].split(os.sep)[0]
+    while os.path.dirname(path) != path:
+        if os.path.exists(os.path.join(path, ".git")):
+            return os.path.basename(path)
+        path = os.path.dirname(path)
+    return None
+
+
 def derive_names(sync_dir: str, project: str | None, name: str | None) -> tuple[str, str]:
     d = os.path.realpath(sync_dir)
     home = os.path.expanduser("~")
@@ -728,6 +766,25 @@ def remote_command_resources(req: dict) -> dict:
     return rules
 
 
+def worker_limits(env: dict, jobs: int, extra: dict) -> dict:
+    """Keep stricter user limits. Several tools interpret zero as all CPUs."""
+    limits = {}
+    for key in {"CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "RAYON_NUM_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL", "CTEST_PARALLEL_LEVEL", "VITEST_MAX_WORKERS",
+                "GOMAXPROCS", *extra}:
+        cap = min(jobs, extra.get(key, jobs))
+        value = env.get(key, "")
+        if re.fullmatch(r"[1-9][0-9]{0,8}", value):
+            cap = min(cap, int(value))
+        limits[key] = str(cap)
+    return limits
+
+
+def remote_limits(ctx: dict, jobs: int) -> dict:
+    # Forward only numeric ceilings. The remote environment may tighten these further.
+    return {k: int(v) for k, v in worker_limits(os.environ, jobs, ctx.get("job_limits", {})).items()}
+
+
 def job_environment(req: dict, project: str, dirname: str, slot: str) -> tuple[dict, list]:
     """Use the same environment and setup scripts during readiness checks and execution."""
     base = _rbase()
@@ -741,12 +798,31 @@ def job_environment(req: dict, project: str, dirname: str, slot: str) -> tuple[d
         "CARGO_TARGET_DIR": os.path.join(base, "cargo", project, dirname),
         "TMPDIR": os.path.join(base, "tmp", project, dirname),
     })
-    env.setdefault("CARGO_BUILD_JOBS", str(req["jobs"]))
+    limits = worker_limits(env, req["jobs"], req.get("job_limits", {}))
+    env.update(limits)
     envdir = _expand(req.get("env_dir") or os.path.join(base, "env"))
     env_files = [os.path.join(envdir, "default.sh"), os.path.join(envdir, project + ".sh")]
-    wrapper = ('set -a; while [ "$1" != "--" ]; do [ -f "$1" ] && . "$1"; shift; done; '
-               'shift; set +a; exec "$@"')
-    return env, ["/bin/bash", "-c", wrapper, "bash", *env_files, "--"]
+    # Project setup may export its own worker counts. Reapply the ceilings after sourcing it.
+    wrapper = """
+set -a
+while [ "$1" != "--" ]; do [ -f "$1" ] && . "$1"; shift; done
+shift
+set +a
+export COMPUTE_JOBS="$1"
+shift
+while [ "$1" != "--" ]; do
+    if ! [[ ${!1} =~ ^[1-9][0-9]{0,8}$ ]] || (( ${!1} > $2 )); then
+        export "$1=$2"
+    else
+        export "$1"
+    fi
+    shift 2
+done
+shift
+exec "$@"
+"""
+    pairs = [item for pair in limits.items() for item in pair]
+    return env, ["/bin/bash", "-c", wrapper, "bash", *env_files, "--", str(req["jobs"]), *pairs, "--"]
 
 
 def remote_tools(req: dict) -> dict:
@@ -1103,6 +1179,7 @@ class Remote:
             "pool": pool, "units": self.h["pools"].get(pool, 0), "weight": weight,
             "argv": ctx["argv"], "cmd": ctx["cmd"], "cwd_rel": ctx.get("cwd_rel", "."),
             "artifacts": ctx.get("artifacts", []),
+            "job_limits": remote_limits(ctx, ctx["threads"]),
             "jobs": ctx["threads"], "expected": ctx["expected"], "host": self.host,
             "ci_reserved": ctx["ci_reserved"],
             "marker": self.h.get("measure_marker"), "ignore_measure": ctx.get("ignore_measure", False),
@@ -1339,7 +1416,7 @@ def run_local_job(ctx: dict, lease: Lease | None, cfg: dict, resource_leases: li
     jobs = ctx.get("threads", cfg["local"]["jobs"].get(ctx["class"], 2))
     env.update({"COMPUTE_JOBS": str(jobs), "COMPUTE_CLASS": ctx["class"], "COMPUTE_HOST": "local",
                 "COMPUTE_SLOT": lease.label if lease else "light"})
-    env.setdefault("CARGO_BUILD_JOBS", str(jobs))
+    env.update(worker_limits(env, jobs, ctx.get("job_limits", {})))
     paths = ctx.get("artifacts", [])
     before = artifact_snapshot(ctx["sync_dir"], paths)
     pass_fds = tuple(fd for acquired in ([lease] if lease else []) + (resource_leases or []) for fd in acquired.fds)
@@ -1692,9 +1769,10 @@ def predictions(ctx: dict) -> dict:
     samples = {}
     try:
         with closing(sqlite3.connect(path, timeout=0.2)) as db:
-            rows = db.execute("""SELECT host, duration FROM jobs WHERE workspace=? AND workload=?
+            rows = db.execute("""SELECT host, duration FROM jobs WHERE workspace=? AND workload IN (?, ?)
                               AND class=? AND finished>? AND rc=0 ORDER BY finished DESC LIMIT 100""",
-                              (ctx["workspace"], ctx["workload"], ctx["class"], time.time() - 7 * 86400))
+                              (ctx["workspace"], ctx["workload"], ctx.get("previous_workload", ctx["workload"]),
+                               ctx["class"], time.time() - 7 * 86400))
             for host, duration in rows:
                 samples.setdefault(host, []).append(duration)
     except sqlite3.Error:
@@ -1886,12 +1964,21 @@ def cmd_run(args, rest: list[str]) -> int:
         "ignore_measure": args.ignore_measure, "state_root": root,
         "resources": resources, "checksum": args.checksum,
     }
-    proj_label = project or args.project or os.path.basename(os.getcwd())
-    key = [proj_label, os.path.realpath(sync_dir or os.getcwd()), dirname, cwd_rel]
+    checkout = checkout_name(sync_dir or os.getcwd())
+    if sync_dir and os.path.commonpath([os.path.realpath(sync_dir), os.getcwd()]) == os.path.realpath(sync_dir):
+        checkout = checkout_name(os.getcwd()) or checkout
+    proj_label = args.project or checkout or project or os.path.basename(os.getcwd())
+    ctx["job_limits"] = cfg["job_limits"].get(checkout or proj_label, {})
+    # Keep the original workspace and argv digests eligible for warm-cache estimates.
+    key = [project or args.project or os.path.basename(os.getcwd()), os.path.realpath(sync_dir or os.getcwd()),
+           dirname, cwd_rel]
     ctx.update(started=time.monotonic(), label=proj_label,
                workspace=hashlib.sha256(json.dumps(key).encode()).hexdigest(),
-               workload=args.workload or hashlib.sha256(json.dumps(rest).encode()).hexdigest()[:16],
+               workload=args.workload or workload_label(rest),
                queued=0.0)
+    ctx["previous_workload"] = args.workload or ctx["workload"][-16:]
+    if rest[0] in BUILD_TOOLS and rest[0] not in args.require_tool:
+        args.require_tool.append(rest[0])
     if args.require_tool and "local" in allowed and cls == "light":
         missing = [t for t in args.require_tool if not shutil.which(t)]
         if missing:
@@ -1961,6 +2048,7 @@ def cmd_run(args, rest: list[str]) -> int:
                         else:
                             client = remotes.setdefault(name, Remote(cfg, name, root))
                             req = client.req(tools=args.require_tool, project=project, dir=dirname,
+                                             job_limits=remote_limits(ctx, sn["jobs"][cls]),
                                              host=name, jobs=sn["jobs"][cls], **{"class": cls},
                                              path_prepend=client.h["path_prepend"])
                             checked = client.call("tools", req) if client.ensure_helper() else None
