@@ -15,10 +15,10 @@ Replace `MODEL` and `BRIEF` with checked values. In Codex, launch Claude through
 Consulting Codex, read-only:
 
 ```sh
-codex exec --ephemeral --sandbox read-only --cd REPO --model MODEL --output-last-message OUTPUT - < BRIEF
+codex exec --ephemeral --sandbox read-only --cd REPO --model gpt-6.3-astra -c 'model_reasoning_effort="high"' --output-last-message OUTPUT - < BRIEF
 ```
 
-Use the exact repository, a checked model, and the configured output paths. Keep user and project config active, and don't add ignore-config, ignore-rules, or bypass flags.
+Use the exact repository and configured output paths. Apply any user-requested model or effort in place of these defaults. Keep user and project config active, and don't add ignore-config, ignore-rules, or bypass flags.
 
 Consulting Antigravity (Gemini 4 Neon), read-only:
 
