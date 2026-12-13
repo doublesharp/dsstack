@@ -679,6 +679,93 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(first(rank([sample("normal")], "heavy")), "local")
 
 
+class PortableChecks(ComputeCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.home / "Workspaces/org/example"
+        self.repo.mkdir(parents=True)
+        self.git("init", "-q")
+        (self.repo / ".gitignore").write_text(".scratch.json\n.cargo/\n")
+        (self.repo / "src").mkdir()
+        (self.repo / "src/ok").write_text("tracked")
+        self.git("add", ".")
+        (self.repo / ".scratch.json").write_text("ignored")
+        (self.repo / ".cargo").mkdir()
+        (self.repo / ".cargo/config.toml").write_text("ignored")
+        self.cmd = ["sh", "-c", 'echo "$COMPUTE_HOST"; cat src/ok; test ! -e .scratch.json && test ! -e .cargo']
+        self.configure()
+        self.set_loads(60, 0)
+
+    def git(self, *args):
+        subprocess.run(["git", *args], cwd=self.repo, env=self.env, check=True)
+
+    def configure(self, tools=None):
+        self.write_profile({"hosts": {HOST: {"python": sys.executable}},
+                            "portable_checks": [{"root": "~/Workspaces/org/example", "argv": self.cmd,
+                                                 "tools": tools or []}]})
+
+    def launch(self, *opts, command=None):
+        return subprocess.run([sys.executable, str(SCRIPT), "run", "--class", "moderate", *opts,
+                               "--", *(command or self.cmd)], cwd=self.repo, env=self.env,
+                              text=True, capture_output=True, timeout=15)
+
+    def test_registered_check_can_overflow_without_transferring_host_config(self):
+        r = self.launch()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), HOST + "\ntracked")
+        original = (self.repo / "src/ok").stat().st_mtime_ns
+        (self.repo / "src/ok").write_text("updated")
+        os.utime(self.repo / "src/ok", ns=(original, original))
+        self.git("rm", "-q", "-f", ".gitignore")
+        (self.repo / ".git/info/exclude").write_text(".scratch.json\n.cargo/\n")
+        r = self.launch()
+        self.assertEqual(r.stdout.strip(), HOST + "\nupdated", r.stderr)
+        mirror, = (self.home / "compute/jobs/example").glob("tracked-*")
+        self.assertFalse((mirror / ".gitignore").exists())
+        row = json.loads(self.compute("history", "--json").stdout)[0]
+        self.assertEqual(row["project"], "example")
+
+    def test_never_promotes_pins_other_commands_or_unknown_inputs(self):
+        for opts, cmd in [(("--where", "local"), None), ((), self.cmd + ["extra"])]:
+            r = self.launch("--dry-run", *opts, command=cmd)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn(HOST, r.stdout)
+        (self.repo / "new.py").write_text("new")
+        r = self.launch("--dry-run")
+        self.assertNotIn(HOST, r.stdout)
+        self.assertIn("untracked", r.stderr)
+        self.git("add", "new.py")
+        (self.repo / ".env").write_text("private")
+        self.git("add", ".env")
+        self.assertNotIn(HOST, self.launch("--dry-run").stdout)
+
+    def test_prerequisites_and_route_reason_are_visible_without_running(self):
+        self.configure(["unavailable-check-tool"])
+        r = self.launch("--dry-run")
+        self.assertIn("missing unavailable-check-tool", r.stdout)
+        self.assertIn("tracked", r.stdout)
+        self.assertIn("no sync", self.launch("--dry-run", command=["true"]).stdout)
+        self.assertIn("pinned", self.launch("--where", "local", "--dry-run").stdout)
+        self.assertFalse((self.home / "compute/jobs/example").exists())
+
+    def test_linked_or_unregistered_sources_stay_local(self):
+        (self.repo / "src/ok").unlink()
+        (self.repo / "src/ok").symlink_to(self.profile)
+        self.assertNotIn(HOST, self.launch("--dry-run").stdout)
+        self.write_profile({"hosts": {HOST: {"python": sys.executable}}})
+        self.assertNotIn(HOST, self.launch("--dry-run").stdout)
+
+    def test_nested_worktree_keeps_the_project_name_for_reports(self):
+        root = self.home / "Workspaces/voicebox/.worktrees/ui"
+        root.mkdir(parents=True)
+        (root / ".git").write_text("gitdir: ../../.git/worktrees/ui\n")
+        (root.parents[1] / ".git/worktrees/ui").mkdir(parents=True)
+        r = subprocess.run([sys.executable, str(SCRIPT), "run", "--class", "moderate", "--", "true"],
+                           cwd=root, env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(self.compute("history", "--json").stdout)[0]["project"], "voicebox")
+
+
 class AdoptionTests(ComputeCase):
     def test_caps_worker_pools_on_both_hosts_after_environment_setup(self):
         self.write_profile({"hosts": {HOST: {"python": sys.executable, "jobs": {"moderate": 4}}},

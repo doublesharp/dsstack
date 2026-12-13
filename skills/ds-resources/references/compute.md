@@ -1,6 +1,6 @@
 # compute: shared slots for heavy work
 
-`scripts/compute.py` is a standard-library scheduler and load balancer. Slots are `flock` semaphores in a state directory, so a crashed job frees its slot at once. With remote hosts configured in the resource profile, `--where auto` places each job given `--sync DIR` on whichever host would finish it soonest, over ssh and rsync. It only governs jobs started through it. Python 3.9+; the remote host needs only `python3`, `ssh`, and `rsync`.
+`scripts/compute.py` is a standard-library scheduler and load balancer. Slots are `flock` semaphores in a state directory, so a crashed job frees its slot at once. With remote hosts configured in the resource profile, `--where auto` places each portable job on whichever host would finish it soonest, over ssh and rsync. It only governs jobs started through it. Python 3.9+; the remote host needs only `python3`, `ssh`, and `rsync`.
 
 ## Capacity, slots, and `COMPUTE_JOBS`
 
@@ -9,6 +9,20 @@ Each host (the local machine included) has a pool of slot **units**; a heavy job
 Both hosts cap `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL`, `VITEST_MAX_WORKERS`, and `GOMAXPROCS` at the allocation. Smaller positive integer settings survive. For project-specific controls, set e.g. `"job_limits": {"example": {"UNIT_WORKERS": 4}}` under `compute`. The key is the checkout name, including when launched in a subdirectory. Variable names must end in `_JOBS`, `_THREADS`, or `_WORKERS`. Each value is a positive integer ceiling.
 
 **Explicit worker flags can override environment settings.** Pass `-j "$COMPUTE_JOBS"` to make, ninja, cargo (`--jobs`), and test runners (`--test-threads`, `-n`, `--jobs`); a command that spawns its own all-core pool oversubscribes the host however few slots are in use. Size units and jobs together: units times threads per job can exceed the CPU count on purpose, but then the host runs hot.
+
+## Registered checks
+
+You can opt a reviewed command into automatic placement in your private resource profile. For example, add this under `compute`.
+
+```json
+"portable_checks": [
+  {"root": "~/Workspaces/example", "argv": ["./scripts/check.sh"], "tools": ["cargo", "python3"]}
+]
+```
+
+From that exact checkout root, `compute run --class heavy --where auto -- ./scripts/check.sh` now considers both hosts. Use checks that need only regular tracked files, write disposable output outside the checkout, and need no private inputs, Git metadata or returned artifacts. Review tracked content before registering a command. There is no wildcard or shell expansion. Use `--where local` to stay local.
+
+The broker sends current tracked contents, including unstaged edits, to a separate mirror with checksum comparisons. Unknown untracked inputs, links, submodules, a custom sync file, and unsupported names keep automatic runs local. Ignored files are omitted. Other commands still need explicit `--sync DIR` for remote eligibility. Custom sync names, filters, resources and artifacts use the normal explicit transfer rules. Dry runs and recent decisions show whether placement was pinned, tracked, explicitly synced, or local without sync.
 
 ## Placement
 

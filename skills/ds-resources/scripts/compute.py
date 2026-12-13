@@ -195,12 +195,31 @@ def load_config(profile_path: str | None = None) -> dict:
     user = profile.get("compute", {}) if isinstance(profile, dict) else {}
     if not isinstance(user, dict):
         die(f"profile {path}: compute must be an object")
-    allowed = {"state", "default_host", "hosts", "local", "balance", "job_limits", "poll_seconds", "remote_poll_seconds"}
+    allowed = {"state", "default_host", "hosts", "local", "balance", "job_limits", "portable_checks",
+               "poll_seconds", "remote_poll_seconds"}
     if user.keys() - allowed:
         die(f"profile {path}: unknown compute fields {sorted(user.keys() - allowed)}")
     for key in ("state", "default_host", "poll_seconds", "remote_poll_seconds"):
         if key in user:
             cfg[key] = user[key]
+    cfg["portable_checks"] = {}
+    checks = user.get("portable_checks", [])
+    if not isinstance(checks, list):
+        die(f"profile {path}: portable_checks must be a list")
+    for check in checks:
+        if not isinstance(check, dict) or check.keys() - {"root", "argv", "tools"}:
+            die(f"profile {path}: invalid portable_checks entry")
+        root, argv, tools = check.get("root"), check.get("argv"), check.get("tools", [])
+        if (not isinstance(root, str) or not os.path.isabs(os.path.expanduser(root))
+                or not isinstance(argv, list) or not argv or not all(isinstance(a, str) and a for a in argv)
+                or not isinstance(tools, list) or not all(isinstance(t, str) and NAME_RE.fullmatch(t) for t in tools)):
+            die(f"profile {path}: invalid portable_checks root, argv or tools")
+        key = (os.path.normpath(os.path.expanduser(root)), tuple(argv))
+        if not NAME_RE.fullmatch(os.path.basename(key[0])):
+            die(f"profile {path}: invalid portable_checks project name")
+        if key in cfg["portable_checks"]:
+            die(f"profile {path}: duplicate portable_checks entry for {root}")
+        cfg["portable_checks"][key] = tools
     cfg["job_limits"] = user.get("job_limits", {})
     if not isinstance(cfg["job_limits"], dict):
         die(f"profile {path}: compute.job_limits must be an object")
@@ -668,7 +687,20 @@ def checkout_name(directory: str) -> str | None:
     if path.startswith(worktrees):
         return path[len(worktrees):].split(os.sep)[0]
     while os.path.dirname(path) != path:
-        if os.path.exists(os.path.join(path, ".git")):
+        marker = os.path.join(path, ".git")
+        if os.path.isfile(marker):
+            try:
+                with open(marker, errors="replace") as fh:
+                    pointer = fh.readline(4096).strip()
+                if pointer.startswith("gitdir: "):
+                    admin = os.path.realpath(os.path.join(path, pointer[8:]))
+                    common = os.path.dirname(os.path.dirname(admin))
+                    if (os.path.basename(os.path.dirname(admin)) == "worktrees"
+                            and os.path.basename(common) == ".git" and os.path.isdir(admin)):
+                        return os.path.basename(os.path.dirname(common))
+            except OSError:
+                pass
+        if os.path.exists(marker):
             return os.path.basename(path)
         path = os.path.dirname(path)
     return None
@@ -1365,13 +1397,51 @@ def fetch_result(remote: Remote, job_id: str) -> tuple[int | None, str]:
     return None, ""
 
 
+def tracked_filter(root: str) -> bytes:
+    """Only regular tracked files, including edits. Never apply repo-supplied rsync rules here."""
+    def files(*flags):
+        return subprocess.check_output(["git", "-C", root, "ls-files", "-z", *flags],
+                                       stderr=subprocess.DEVNULL, timeout=10).split(b"\0")[:-1]
+
+    if (not os.path.isdir(os.path.join(root, ".git")) or os.path.exists(os.path.join(root, ".compute-sync"))
+            or any(os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"))):
+        raise ValueError("requires a plain Git checkout without custom sync rules")
+    if files("--others", "--exclude-standard"):
+        raise ValueError("untracked inputs")
+    # Sender-only rules let rsync delete stale files from the dedicated mirror.
+    paths = set()
+    for record in files("--stage"):
+        meta, name = record.split(b"\t", 1)
+        mode, _, stage = meta.split()
+        path = os.fsdecode(name)
+        if (mode not in (b"100644", b"100755") or stage != b"0"
+                or not re.fullmatch(r"[a-zA-Z0-9_./+-]+", path)
+                or any(part.startswith(".env") or part in (".local", ".direnv", ".npmrc", ".scratch.json")
+                       for part in path.split("/"))
+                or path.endswith((".pem", ".key", ".p12"))):
+            raise ValueError("unsupported or private tracked path")
+        full = os.path.join(root, path)
+        if not os.path.isfile(full) or os.path.realpath(full) != full:
+            raise ValueError("missing or linked tracked input")
+        paths.add(path)
+        while "/" in path:
+            path = os.path.dirname(path)
+            paths.add(path + "/")
+    if not paths:
+        raise ValueError("empty checkout")
+    return ("".join(f"S /{path}\n" for path in sorted(paths)) + "H *\n").encode()
+
+
 def rsync_up(remote: Remote, ctx: dict, jobdir: str) -> int:
     src = ctx["sync_dir"].rstrip("/") + "/"
+    manifest = ctx.get("tracked_filter")
+    filters = (["--no-links", "--filter=merge -"] if manifest else
+               sync_filters(ctx["sync_dir"], ctx.get("includes", []), ctx.get("excludes", [])))
     cmd = ["rsync", "-a", "--delete", "--safe-links", "--timeout=120",
            *(["--checksum"] if ctx.get("checksum") else []),
-           *sync_filters(ctx["sync_dir"], ctx.get("includes", []), ctx.get("excludes", [])),
+           *filters,
            "-e", remote.rsync_e(), src, f"{remote.h['ssh']}:{jobdir}/"]
-    return subprocess.run(cmd).returncode
+    return subprocess.run(cmd, input=manifest).returncode
 
 
 def deliver_artifacts(ctx: dict, rc: int, available: list[str], remote: Remote | None = None,
@@ -1732,7 +1802,8 @@ def explain(job: dict, ranking: dict, chosen: str) -> str:
             note += " [missing " + ", ".join(o["tools"]) + "]"
         parts.append(f"{o['host']} ~{o['finish']:g}s (load {o['load1']:.1f}/{o['cpus']}, speed {o['speed']:g}, "
                      f"{o['free']} free units, {o['threads']} threads){note}")
-    return f"{job['class']}/{job['latency']} -> {chosen}: " + "; ".join(parts)
+    route = f" [{job['route']}]" if "route" in job else ""
+    return f"{job['class']}/{job['latency']} -> {chosen}: " + "; ".join(parts) + route
 
 
 def history_path(root: str) -> str:
@@ -1909,6 +1980,27 @@ def cmd_run(args, rest: list[str]) -> int:
         die(str(exc), 2)
     where = args.where
     sync_dir = os.path.abspath(args.sync) if args.sync else None
+    manifest = None
+    cwd = os.getcwd()
+    tools = cfg["portable_checks"].get((cwd, tuple(rest)))
+    if (tools is not None and where != "local" and cfg["hosts"] and cls != "light"
+            and (sync_dir == cwd or (not sync_dir and where == "auto"))
+            and not (args.name or args.include or args.exclude or args.artifacts or resource)
+            and args.project in (None, os.path.basename(cwd))):
+        try:
+            manifest = tracked_filter(cwd)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            if where != "auto":
+                die(f"cannot prepare tracked check: {exc}")
+            log(f"keeping registered check local: {exc}")
+            sync_dir = None
+        else:
+            sync_dir = cwd
+            args.checksum = True
+            args.project = os.path.basename(cwd)
+            args.name = "tracked-" + hashlib.sha256(os.fsencode(cwd)).hexdigest()[:12]
+            args.require_tool.extend(t for t in tools if t not in args.require_tool)
+            log(f"registered check: {args.project} (tracked files only)")
     if sync_dir and not os.path.isdir(sync_dir):
         die(f"--sync {args.sync}: not a directory", 2)
     if args.checksum and not sync_dir:
@@ -1962,7 +2054,7 @@ def cmd_run(args, rest: list[str]) -> int:
         "host": None,
         "cwd_rel": cwd_rel, "includes": args.include or [], "excludes": args.exclude or [],
         "ignore_measure": args.ignore_measure, "state_root": root,
-        "resources": resources, "checksum": args.checksum,
+        "resources": resources, "checksum": args.checksum, "tracked_filter": manifest,
     }
     checkout = checkout_name(sync_dir or os.getcwd())
     if sync_dir and os.path.commonpath([os.path.realpath(sync_dir), os.getcwd()]) == os.path.realpath(sync_dir):
@@ -2000,6 +2092,10 @@ def cmd_run(args, rest: list[str]) -> int:
            "work": float(args.expect or bal["work_seconds"][cls]),
            "sync": {h: sync_times.get(sync_key(h, project, dirname), bal["sync_default_seconds"]) if sync_dir else 0
                     for h in remote_allowed}}
+    job["route"] = ("pinned" if where != "auto" else "tracked" if manifest else
+                    "explicit sync" if sync_dir else "no sync")
+    if arch != "any":
+        job["route"] += f", {arch}"
     pool_name, weight = cfg["local"]["classes"].get(cls, [None, 0]) if cls != "light" else (None, 0)
     pool = Pool(os.path.join(root, "slots"), pool_name, cfg["local"]["slots"][pool_name]) if pool_name else None
     remotes: dict = {}
@@ -2147,6 +2243,8 @@ def cmd_run(args, rest: list[str]) -> int:
     drop_waiter()
     if len(ranking["options"]) > 1:
         log("placement: " + explain(job, ranking, chosen))
+    elif job["route"] == "no sync" and cfg["hosts"] and time.time() - t0 >= 10:
+        log("local-only wait: use --sync DIR for portable jobs after checking private inputs")
     record_decision(root, {"ts": time.time(), "project": proj_label, "class": cls, "latency": latency,
                            "chosen": "local", "why": explain(job, ranking, "local")})
     waited = time.time() - t0
