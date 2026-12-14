@@ -7,7 +7,7 @@
 
 <h1 align="center">dsstack</h1>
 
-<p align="center">16 core skills and an optional security skill for coding agents, especially Codex, Claude, and Antigravity (Gemini 4 Neon), with a Python standard-library installer.</p>
+<p align="center">17 core skills and an optional security skill for coding agents, especially Codex, Claude, and Antigravity (Gemini 4 Neon), with a Python standard-library installer.</p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
@@ -60,6 +60,7 @@ Start with `ds-work`, `ds-debug`, `ds-tdd`, and `ds-review`. Choose domain skill
 | Delivery | [ds-work](skills/ds-work/SKILL.md) · [ds-plan](skills/ds-plan/SKILL.md) | Task lists, plans, blockers, and handoffs. |
 | Correctness | [ds-debug](skills/ds-debug/SKILL.md) · [ds-tdd](skills/ds-tdd/SKILL.md) · [ds-review](skills/ds-review/SKILL.md) | Reproduce failures, test fixes, and review a diff or an application. |
 | Consultation | [ds-consult](skills/ds-consult/SKILL.md) | Get independent opinions and choose a council suited to the decision. |
+| Agent instructions | [ds-context](skills/ds-context/SKILL.md) | Replace enforceable guidance with checks and measure which instructions help agents complete real tasks. |
 | Resources | [ds-resources](skills/ds-resources/SKILL.md) | Check disk capacity, schedule shared builds, and clean up task-owned output. |
 | Languages & services | [ds-rust](skills/ds-rust/SKILL.md) · [ds-typescript](skills/ds-typescript/SKILL.md) · [ds-solidity](skills/ds-solidity/SKILL.md) | Rust tests, TypeScript services, and Solidity contracts. |
 | Authentication | [ds-auth](skills/ds-auth/SKILL.md) | Passkey-first accounts, privileged access, recovery, sessions, and scoped client grants. |

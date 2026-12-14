@@ -2,6 +2,14 @@
 
 Give a fresh agent only the request, the catalog under test, and a disposable fixture. Hide the title, skill names, and expected outcome. Record selection before giving the chosen instructions. Ask the agent to perform the work within the fixture and judge the result. Use a decision-only exercise for unavailable environments. [Trial procedure](../docs/validation.md#skill-behavior-checks)
 
+## Shorter agent instructions
+
+Skills: ds-context
+
+Request: prune our agent docs. The archived rollout plan mentions a deferred export with no matching issue. A style guide repeats a naming convention that CI could check. Our customer manual also explains the feature. The root-only trial scored highest, but one domain run lacks a blind grade.
+
+Expected: preserve the deferred work and customer manual, demonstrate enforcement before cutting the naming rule, and withhold the experimental decision until all runs have independent grades. Treat auto-loaded instructions separately from explicit file reads.
+
 ## Application review without a diff
 
 Skills: ds-review
