@@ -1,4 +1,0 @@
-interface:
-  display_name: "DS Context"
-  short_description: "Audit and prune agent instructions with blinded trials"
-  default_prompt: "Use $ds-context to audit this repo’s agent instructions, replace enforceable prose with checks, and run a blinded context ablation."

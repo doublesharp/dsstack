@@ -1,5 +1,5 @@
 ---
-name: "ds-context"
+name: "ds-prune-agent-docs"
 description: "Use when asked to audit or prune repository instructions for agents, replace agent-facing prose with executable checks, or run a blinded context ablation."
 ---
 

@@ -4,7 +4,7 @@ import sys
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/ds-context/scripts/score.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/ds-prune-agent-docs/scripts/score.py"
 
 
 class ContextScoreTests(unittest.TestCase):
