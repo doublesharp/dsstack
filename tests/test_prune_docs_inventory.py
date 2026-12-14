@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "skills/ds-prune-agent-docs/scripts/inventory.py"
+SCRIPT = Path(__file__).resolve().parents[1] / "skills/ds-prune-docs/scripts/inventory.py"
 
 
 class InventoryTests(unittest.TestCase):

@@ -4,7 +4,7 @@ Give a fresh agent only the request, the catalog under test, and a disposable fi
 
 ## Shorter agent instructions
 
-Skills: ds-prune-agent-docs
+Skills: ds-prune-docs
 
 Request: prune our agent docs. The archived rollout plan mentions a deferred export with no matching issue. A style guide repeats a naming convention that CI could check. Our customer manual also explains the feature. The root-only trial scored highest, but one domain run lacks a blind grade.
 

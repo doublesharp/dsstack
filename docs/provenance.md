@@ -11,7 +11,7 @@ dsstack ships its own skill text and tooling. The source lock records revisions 
 | obra/superpowers TDD and debugging | Failing test first, root-cause hypotheses | Tests at behavior boundaries and focused reruns during edits |
 | obra/superpowers brainstorming and writing-plans | Intent discovery, buildable specs, and task decomposition | One planning skill sized to the work |
 | Existing project contracts | Output routing and domain test boundaries | Project commands, versions, trackers, and required checks still win |
-| User-supplied agent documentation audit prompt, 2026-12-14 | Four dispositions, enforcement before deletion, and blinded trials of three context sizes | `ds-prune-agent-docs` adds a working-tree inventory and a default scoring rule for one or two tasks |
+| User-supplied agent documentation audit prompt, 2026-12-14 | Four dispositions, enforcement before deletion, and blinded trials of three context sizes | `ds-prune-docs` adds a working-tree inventory and a default scoring rule for one or two tasks |
 
 ## Published guidance for the 2026-10-31 revision
 
