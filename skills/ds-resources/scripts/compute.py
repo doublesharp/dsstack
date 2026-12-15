@@ -25,6 +25,7 @@ import math
 import shutil
 import sqlite3
 import statistics
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import os
 import platform
@@ -111,6 +112,7 @@ def default_host(entry: dict) -> dict:
     base.update({
         "ssh": None, "python": "python3", "root": "~/compute", "env_dir": None,
         "measure_marker": "~/compute/MEASURING", "path_prepend": ["~/.cargo/bin"],
+        "ci_min_units": 0, "github_runners": {},
         "busy_pattern": "Runner.Worker", "pause_commands": [], "resume_commands": [],
     })
     base.update(entry)
@@ -167,6 +169,16 @@ def check_machine(where: str, m: dict, path: str) -> None:
         die(f"profile {path}: {where}.max_norm_load must be a positive number")
     if type(m["ci_units"]) is not int or m["ci_units"] < 0 or type(m["adaptive"]) is not bool:
         die(f"profile {path}: {where} needs nonnegative integer ci_units and boolean adaptive")
+    floor, sources = m.get("ci_min_units", 0), m.get("github_runners", {})
+    if type(floor) is not int or floor < 0 or (where == "local" and (floor or sources)):
+        die(f"profile {path}: ci_min_units and github_runners require a remote host and a nonnegative floor")
+    if not isinstance(sources, dict) or (sources and not m["ci_units"]):
+        die(f"profile {path}: {where}.github_runners needs a scope map and positive ci_units")
+    for scope, names in sources.items():
+        if (not re.fullmatch(r"(orgs/[a-zA-Z0-9-]+|repos/[a-zA-Z0-9-]+/[a-zA-Z0-9_.-]+)", scope)
+                or scope.split("/")[-1] in (".", "..") or not isinstance(names, list) or not names
+                or not all(isinstance(n, str) and n.strip() for n in names) or len(set(names)) != len(names)):
+            die(f"profile {path}: {where}.github_runners expects orgs/OWNER or repos/OWNER/REPO and distinct names")
     if any(type(m["jobs"].get(cls)) is not int or m["jobs"][cls] < 1 for cls in CLASSES):
         die(f"profile {path}: {where}.jobs requires positive integer thread counts")
     rules = m["command_resources"]
@@ -1587,6 +1599,44 @@ def fake_facts(name: str) -> dict:
     return json.loads(raw).get(name, {}) if raw else {}
 
 
+def github_pressure(root: str, name: str, sources: dict) -> dict:
+    """Sample named runners from the coordinator only. Missing observations consume capacity."""
+    if not sources:
+        return {}
+
+    def sample(scope):
+        try:
+            result = subprocess.run(["gh", "api", "--hostname", "github.com", scope + "/actions/runners?per_page=100"],
+                                    capture_output=True, timeout=3, check=True)
+            states = {r["name"]: r.get("busy") for r in json.loads(result.stdout)["runners"]}
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
+            states = {}
+        return [states.get(n) for n in sources[scope]]
+
+    # One bounded refresh across concurrent dispatchers. Keep only counts, never runner records.
+    key = hashlib.sha256(json.dumps(sources, sort_keys=True).encode()).hexdigest()[:16]
+    directory = os.path.join(root, "load")
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, f"{name}-ci-{key}.json")
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = read_json(path) or {}
+        if cached and 0 <= time.time() - cached["ts"] < 20:
+            return cached["counts"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            states = [state for group in pool.map(sample, sources) for state in group]
+        counts = {"github_busy": sum(s is True for s in states), "ci_unknown": sum(type(s) is not bool for s in states)}
+        atomic_write(path, {"ts": time.time(), "counts": counts})
+        return counts
+
+
+def ci_pressure(machine: dict, facts: dict) -> tuple[int, int, int]:
+    # A runner can be visible to both observers. Windows VM leases are accounted for in the pool itself.
+    workers = max(len(facts.get("ci_workers", ())), facts.get("github_busy", 0))
+    unknown = facts.get("ci_unknown", 0)
+    return workers, unknown, max(machine.get("ci_min_units", 0), (workers + unknown) * machine["ci_units"])
+
+
 def build_snapshot(name: str, machine: dict, facts: dict, pools: dict, running: list, measuring_marker, cfg: dict,
                    calib: dict, down: bool = False) -> dict:
     facts = {**facts, **fake_facts(name)}
@@ -1595,8 +1645,7 @@ def build_snapshot(name: str, machine: dict, facts: dict, pools: dict, running: 
     load1 = float(facts.get("load1") or 0.0)
     recent = recent_threads(running, cfg["balance"], time.time())
     eff_load = load1 + recent
-    workers = len(facts.get("ci_workers", ()))
-    reserved = workers * machine.get("ci_units", 0)
+    workers, unknown, reserved = ci_pressure(machine, facts)
     jobs = machine["jobs"]
     pressure = facts.get("memory_pressure", "unknown") if machine.get("adaptive") else "unknown"
     if machine.get("adaptive"):
@@ -1615,7 +1664,7 @@ def build_snapshot(name: str, machine: dict, facts: dict, pools: dict, running: 
         "resources": facts.get("resources", {}),
         "max_norm_load": machine.get("max_norm_load"), "reserve": machine.get("interactive_reserve", 0),
         "jobs": jobs, "classes": machine["classes"],
-        "memory_pressure": pressure, "ci_workers": workers, "ci_reserved": reserved,
+        "memory_pressure": pressure, "ci_workers": workers, "ci_unknown": unknown, "ci_reserved": reserved,
         "free_cpu_capacity": round(max(0.0, cpus - eff_load) * speed, 2),
         "window": window_status(measuring_marker) if measuring_marker else None,
     }
@@ -1671,6 +1720,7 @@ def remote_snapshot(cfg: dict, name: str, root: str, remotes: dict, force: bool 
                 pass
             forget_sample(root, name)
             marker = None
+    data = {**data, **github_pressure(root, name, machine["github_runners"])}
     return build_snapshot(name, machine, data, data.get("pools", {}), data.get("running", []),
                           marker or measuring(root, name), cfg, calibration(root))
 
@@ -2312,8 +2362,8 @@ def print_host(name: str, sn: dict, root: str) -> None:
     print(f"  effective free capacity {sn['free_cpu_capacity']:g} (free cpus x speed); {pools}")
     if sn["memory_pressure"] != "unknown":
         print(f"  memory pressure: {sn['memory_pressure']}, new job threads: {sn['jobs']}")
-    if sn["ci_workers"]:
-        print(f"  CI workers: {sn['ci_workers']}, reserved units: {sn['ci_reserved']}")
+    if sn["ci_workers"] or sn["ci_reserved"]:
+        print(f"  CI workers: {sn['ci_workers']}, unknown: {sn['ci_unknown']}, reserved units: {sn['ci_reserved']}")
     if sn["measuring"]:
         print(f"  MEASURING: {describe_window(sn['measuring'])}")
     for resource, holder in sorted(sn["resources"].items()):
@@ -2485,14 +2535,15 @@ def cmd_measure(args) -> int:
         owner = owner_pid(args.owner_pid)
         info = window_info(args.reason or "", max_seconds, owner)
 
-    def running_jobs() -> tuple[list, list, bool]:
+    def running_jobs() -> tuple[list, int, bool]:
         if is_local:
             jobs = unique_jobs(h for p in local_status(root, cfg)["pools"].values() for h in p["holders"])
-            return jobs, [], True
+            return jobs, 0, True
         pr = remote.probe()
         if pr is None:
-            return [], [], False
-        return unique_jobs(pr["running"]), pr["ci_workers"], True
+            return [], 0, False
+        busy, unknown, _ = ci_pressure(hcfg, {**pr, **github_pressure(root, host, hcfg["github_runners"])})
+        return unique_jobs(pr["running"]), busy + unknown, True
 
     if args.action == "sudoers":
         if is_local:
@@ -2515,7 +2566,7 @@ def cmd_measure(args) -> int:
         for j in jobs:
             print(f"    - {describe_holder(j)}")
         if not is_local:
-            print(f"  busy-pattern processes: {len(workers)}")
+            print(f"  busy or unverified CI workers: {workers}")
         return 0
 
     if args.action == "begin":
@@ -2545,12 +2596,12 @@ def cmd_measure(args) -> int:
         for j in jobs:
             print(f"  - {describe_holder(j)}")
         if remote:
-            print(f"busy-pattern processes active: {len(workers)}")
+            print(f"busy or unverified CI workers: {workers}")
             if args.pause and not ci_commands(hcfg, "pause"):
                 log("--pause: no pause_commands are configured for this host")
             elif args.pause:
                 if workers and not args.force:
-                    log("a busy-pattern process is running on the host; not pausing (re-run with --force to override)")
+                    log("CI is active or unverified on the host; not pausing (re-run with --force to override)")
                 else:
                     pause_or_resume(remote, hcfg, "pause")
             elif ci_commands(hcfg, "pause"):

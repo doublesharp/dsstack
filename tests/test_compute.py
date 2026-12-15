@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills/ds-resources/scripts/compute.py"
@@ -623,6 +624,55 @@ def rank(snaps, cls="moderate", latency=None, arch="any", work=None, sync=None, 
 def first(result):
     return result["order"][0]["host"] if result["order"] else None
 
+
+
+class HiddenRunnerTests(ComputeCase):
+    def setUp(self):
+        super().setUp()
+        self.sources = {"orgs/acme": ["linux-1", "linux-2"], "repos/acme/site": ["site"]}
+        self.write_profile({"hosts": {HOST: {"ci_units": 2, "ci_min_units": 2,
+                                              "github_runners": self.sources, "slots": {"shared": 7}}}})
+        self.cfg = C.load_config(str(self.profile))
+        self.facts = {"cpus": 16, "pools": {"shared": {"units": 7, "free": 5}}, "ci_workers": []}
+
+    def snapshot(self, runners):
+        def api(args, **kw):
+            scope = args[-1].split("/actions/")[0]
+            if scope not in runners:
+                raise subprocess.TimeoutExpired("gh", 3)
+            return subprocess.CompletedProcess(args, 0, json.dumps({"runners": runners[scope]}))
+        with patch.object(C.Remote, "probe", return_value=self.facts), patch.object(C.subprocess, "run", api):
+            return C.remote_snapshot(self.cfg, HOST, str(self.state), {})
+
+    def test_hidden_workers_hold_back_heavy_only_and_do_not_count_windows_twice(self):
+        host = self.snapshot({"orgs/acme": [{"name": n, "busy": True} for n in ("linux-1", "linux-2", "windows")],
+                              "repos/acme/site": [{"name": "site", "busy": False}]})
+        self.assertEqual((host["ci_workers"], host["ci_reserved"], host["ci_unknown"]), (2, 4, 0))
+        self.assertIsNone(first(rank([host], "heavy")))
+        self.assertEqual(first(rank([host], "moderate")), HOST)
+
+    def test_idle_floor_allows_development_and_uses_shared_cache(self):
+        host = self.snapshot({scope: [{"name": n, "busy": False} for n in names]
+                              for scope, names in self.sources.items()})
+        self.assertEqual((host["ci_workers"], host["ci_reserved"]), (0, 2))
+        self.assertEqual(first(rank([host], "heavy")), HOST)
+        self.assertEqual(self.snapshot({})["ci_unknown"], 0)
+        with patch.object(C.time, "time", return_value=time.time() + 60):
+            stale = self.snapshot({})
+        self.assertEqual((stale["ci_workers"], stale["ci_unknown"], stale["ci_reserved"]), (0, 3, 6))
+        self.assertIsNone(first(rank([stale], "moderate")))
+
+    def test_missing_runner_and_failed_scope_are_reserved_without_duplicating_visible_worker(self):
+        self.facts["ci_workers"] = ["visible"]
+        host = self.snapshot({"orgs/acme": [{"name": "linux-1", "busy": True}]})
+        self.assertEqual((host["ci_workers"], host["ci_unknown"], host["ci_reserved"]), (1, 2, 6))
+
+    def test_invalid_runner_configuration_is_rejected(self):
+        for change in ({"ci_min_units": -1}, {"github_runners": {"orgs/a/other": ["runner"]}},
+                       {"github_runners": {"orgs/a": ["runner", "runner"]}}):
+            self.write_profile({"hosts": {HOST: {"ci_units": 2, **change}}})
+            with self.assertRaises(SystemExit):
+                C.load_config(str(self.profile))
 
 
 class AdmissionTests(unittest.TestCase):
